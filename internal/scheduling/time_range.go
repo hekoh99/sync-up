@@ -26,6 +26,10 @@ func NewTimeRange(
 	}, nil
 }
 
+func (r TimeRange) IsValid() bool {
+	return r.start.Before(r.end)
+}
+
 func (r TimeRange) Start() time.Time {
 	return r.start
 }
