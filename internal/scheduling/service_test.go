@@ -1,0 +1,447 @@
+package scheduling
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+type membershipTestRepository struct {
+	mu       sync.Mutex
+	sessions map[string]*Session
+	failure  error
+}
+
+func copyTestSession(session *Session) *Session {
+	copy := *session
+	copy.participants = make(map[string]Participant, len(session.participants))
+
+	for id, participant := range session.participants {
+		copy.participants[id] = participant
+	}
+
+	return &copy
+}
+
+func (r *membershipTestRepository) Create(ctx context.Context, session *Session) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if r.failure != nil {
+		return r.failure
+	}
+
+	if _, ok := r.sessions[session.ID()]; ok {
+		return newError(Conflict, "repository.Create", "duplicate ID")
+	}
+
+	r.sessions[session.ID()] = copyTestSession(session)
+
+	return nil
+}
+
+func (r *membershipTestRepository) Get(ctx context.Context, id string) (*Session, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if r.failure != nil {
+		return nil, r.failure
+	}
+
+	session, ok := r.sessions[id]
+	if !ok {
+		return nil, newError(NotFound, "repository.Get", "session not found")
+	}
+
+	return copyTestSession(session), nil
+}
+
+func (r *membershipTestRepository) Update(ctx context.Context, id string, change func(*Session) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	current, ok := r.sessions[id]
+	if !ok {
+		return newError(NotFound, "repository.Update", "session not found")
+	}
+
+	updated := copyTestSession(current)
+	if err := change(updated); err != nil {
+		return err
+	}
+
+	if r.failure != nil {
+		return r.failure
+	}
+
+	r.sessions[id] = updated
+
+	return nil
+}
+
+func TestServiceMembership(t *testing.T) {
+	ctx := context.Background()
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, time.Now, func() string {
+		return "session"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := service.CreateSession(ctx, "creator", "Meeting", "UTC")
+	if err != nil || created.SessionID != "session" {
+		t.Fatalf("create: %v, %v", created, err)
+	}
+
+	if _, ok := repository.sessions["session"].FindParticipantByID("creator"); !ok {
+		t.Fatal("creator was not persisted")
+	}
+
+	_, err = service.CreateSession(ctx, "other", "Different", "UTC")
+	requireErrorKind(t, err, Conflict)
+
+	if repository.sessions["session"].Title() != "Meeting" {
+		t.Fatal("duplicate creation overwrote session")
+	}
+
+	if err := service.JoinSession(ctx, "session", "member", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	err = repository.Update(ctx, "session", func(session *Session) error {
+		return session.SubmitAvailability("member", Availability{})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	requireErrorKind(t, service.JoinSession(ctx, "session", "member", "UTC"), Conflict)
+	requireErrorKind(t, service.JoinSession(ctx, "missing", "member", "UTC"), NotFound)
+	requireErrorKind(t, service.LeaveSession(ctx, "session", "outsider"), Forbidden)
+
+	failure := errors.New("storage unavailable")
+	repository.failure = failure
+	err = service.LeaveSession(ctx, "session", "member")
+	requireErrorKind(t, err, Internal)
+
+	if !errors.Is(err, failure) {
+		t.Fatal("repository cause was lost")
+	}
+
+	if _, ok := repository.sessions["session"].FindParticipantByID("member"); !ok {
+		t.Fatal("failed persistence changed stored membership")
+	}
+
+	repository.failure = nil
+
+	if err := service.LeaveSession(ctx, "session", "member"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.JoinSession(ctx, "session", "member", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	member, _ := repository.sessions["session"].FindParticipantByID("member")
+	if _, submitted := member.Availability(); submitted {
+		t.Fatal("rejoined member retained submission")
+	}
+}
+
+func TestServiceConcurrentJoins(t *testing.T) {
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, time.Now, func() string {
+		return "session"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	if _, err := service.CreateSession(ctx, "creator", "Meeting", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	const count = 20
+	results := make(chan error, count)
+
+	for i := 0; i < count; i++ {
+		userID := fmt.Sprintf("user-%d", i)
+
+		go func() {
+			results <- service.JoinSession(ctx, "session", userID, "UTC")
+		}()
+	}
+
+	for i := 0; i < count; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := len(repository.sessions["session"].Participants()); got != count+1 {
+		t.Fatalf("got %d participants, want %d", got, count+1)
+	}
+}
+
+func TestNewServiceRequiresDependencies(t *testing.T) {
+	repository := &membershipTestRepository{}
+	generator := func() string {
+		return "id"
+	}
+
+	_, err := NewService(nil, time.Now, generator)
+	requireErrorKind(t, err, InvalidInput)
+
+	var nilRepository *membershipTestRepository
+	_, err = NewService(nilRepository, time.Now, generator)
+	requireErrorKind(t, err, InvalidInput)
+
+	_, err = NewService(repository, nil, generator)
+	requireErrorKind(t, err, InvalidInput)
+
+	_, err = NewService(repository, time.Now, nil)
+	requireErrorKind(t, err, InvalidInput)
+}
+
+func TestServiceSessionInformationAndSettings(t *testing.T) {
+	ctx := context.Background()
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, func() time.Time {
+		return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	}, func() string {
+		return "id"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.CreateSession(ctx, "creator", "Meeting", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.JoinSession(ctx, "id", "member", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r, _ := NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := NewAvailability([]TimeRange{
+		r,
+	})
+
+	if err := repository.Update(ctx, "id", func(session *Session) error {
+		return session.SubmitAvailability("creator", availability)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	details, err := service.GetSession(ctx, "id", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if details.SessionID != "id" || details.Title != "Meeting" || details.CreatorID != "creator" || details.Status != string(SessionOpen) || len(details.Participants) != 2 || details.ConfirmedTime != nil {
+		t.Fatalf("unexpected session details: %+v", details)
+	}
+
+	for i := range details.Participants {
+		participant := &details.Participants[i]
+		if participant.UserID == "creator" {
+			if !participant.Availability.Submitted || len(participant.Availability.Ranges) != 1 {
+				t.Fatal("submitted availability missing")
+			}
+
+			participant.Availability.Ranges[0].Start = start.Add(time.Hour)
+		}
+	}
+
+	details.Participants[0].UserID = "changed"
+
+	fresh, err := service.GetSession(ctx, "id", "creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, participant := range fresh.Participants {
+		if participant.UserID == "creator" && !participant.Availability.Ranges[0].Start.Equal(start) {
+			t.Fatal("DTO mutation changed stored availability")
+		}
+	}
+
+	_, err = service.GetSession(ctx, "id", "outsider")
+	requireErrorKind(t, err, Forbidden)
+
+	_, err = service.GetSession(ctx, "missing", "creator")
+	requireErrorKind(t, err, NotFound)
+
+	if err := service.UpdateTitle(ctx, "id", "member", "New title"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.UpdateTimeZone(ctx, "id", "creator", "Asia/Seoul"); err != nil {
+		t.Fatal(err)
+	}
+
+	requireErrorKind(t, service.UpdateTitle(ctx, "id", "outsider", "bad"), Forbidden)
+	requireErrorKind(t, service.UpdateTimeZone(ctx, "id", "creator", "Invalid/Zone"), InvalidInput)
+
+	fresh, err = service.GetSession(ctx, "id", "member")
+	if err != nil || fresh.Title != "New title" {
+		t.Fatalf("title not persisted: %v", err)
+	}
+
+	for _, participant := range fresh.Participants {
+		if participant.UserID == "creator" && (participant.TimeZone != "Asia/Seoul" || !participant.Availability.Ranges[0].Start.Equal(start)) {
+			t.Fatal("timezone update changed availability or was not persisted")
+		}
+	}
+
+	failure := errors.New("storage failed")
+	repository.failure = failure
+	err = service.UpdateTitle(ctx, "id", "creator", "unsaved")
+	requireErrorKind(t, err, Internal)
+
+	if !errors.Is(err, failure) {
+		t.Fatal("storage cause was not preserved")
+	}
+
+	repository.failure = nil
+
+	if repository.sessions["id"].Title() != "New title" {
+		t.Fatal("failed update modified persisted state")
+	}
+
+	if err := service.LeaveSession(ctx, "id", "creator"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = service.GetSession(ctx, "id", "creator")
+	requireErrorKind(t, err, Forbidden)
+}
+
+func TestGetSessionClipsAndOrdersParticipants(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	clockCalls := 0
+
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, func() time.Time {
+		clockCalls++
+
+		return now.Add(time.Duration(clockCalls-1) * time.Hour)
+	}, func() string {
+		return "id"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.CreateSession(ctx, "z", "Meeting", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{
+		"b",
+		"a",
+		"c",
+	} {
+		if err := service.JoinSession(ctx, "id", id, "UTC"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	past, _ := NewTimeRange(now.Add(-2*time.Hour), now.Add(-time.Hour))
+	crossing, _ := NewTimeRange(now.Add(-time.Hour), now.Add(time.Hour))
+	pastAvailability, _ := NewAvailability([]TimeRange{
+		past,
+	})
+	crossingAvailability, _ := NewAvailability([]TimeRange{
+		crossing,
+	})
+
+	if err := repository.Update(ctx, "id", func(session *Session) error {
+		if err := session.SubmitAvailability("a", pastAvailability); err != nil {
+			return err
+		}
+
+		if err := session.SubmitAvailability("b", crossingAvailability); err != nil {
+			return err
+		}
+
+		return session.SubmitAvailability("c", crossingAvailability)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	details, err := service.GetSession(ctx, "id", "z")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if clockCalls != 1 {
+		t.Fatalf("clock called %d times", clockCalls)
+	}
+
+	for i, id := range []string{
+		"a",
+		"b",
+		"c",
+		"z",
+	} {
+		if details.Participants[i].UserID != id {
+			t.Fatalf("participants not ordered: %+v", details.Participants)
+		}
+	}
+
+	empty := details.Participants[0].Availability
+	if !empty.Submitted || empty.Ranges == nil || len(empty.Ranges) != 0 {
+		t.Fatal("expired submission must have a non-nil empty range collection")
+	}
+
+	for _, participant := range details.Participants[1:3] {
+		ranges := participant.Availability.Ranges
+		if !participant.Availability.Submitted || len(ranges) != 1 || !ranges[0].Start.Equal(now) || !ranges[0].End.Equal(now.Add(time.Hour)) {
+			t.Fatalf("incorrect clipped range: %+v", participant)
+		}
+	}
+
+	unsubmitted := details.Participants[3].Availability
+	if unsubmitted.Submitted || unsubmitted.Ranges == nil || len(unsubmitted.Ranges) != 0 {
+		t.Fatal("unsubmitted availability was not preserved")
+	}
+
+	stored, _ := repository.sessions["id"].FindParticipantByID("b")
+	storedAvailability, _ := stored.Availability()
+	if !storedAvailability.Ranges()[0].Start().Equal(crossing.Start()) {
+		t.Fatal("query modified stored availability")
+	}
+}
