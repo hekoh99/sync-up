@@ -238,6 +238,39 @@ func (s *Service) GetCommonAvailability(
 	}, nil
 }
 
+func (s *Service) ConfirmSession(ctx context.Context, sessionID, userID string, selected TimeRange) error {
+	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		return session.Confirm(userID, selected, s.now())
+	})
+	if err != nil {
+		return serviceRepositoryError("Service.ConfirmSession", err)
+	}
+
+	return nil
+}
+
+func (s *Service) RevokeConfirmation(ctx context.Context, sessionID, userID string) error {
+	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		return session.RevokeConfirmation(userID)
+	})
+	if err != nil {
+		return serviceRepositoryError("Service.RevokeConfirmation", err)
+	}
+
+	return nil
+}
+
+func (s *Service) CancelSession(ctx context.Context, sessionID, userID string) error {
+	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		return session.Cancel(userID)
+	})
+	if err != nil {
+		return serviceRepositoryError("Service.CancelSession", err)
+	}
+
+	return nil
+}
+
 func serviceRepositoryError(op string, err error) error {
 	var classified *Error
 

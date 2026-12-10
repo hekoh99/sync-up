@@ -616,3 +616,151 @@ func TestServiceConcurrentAvailabilitySubmissions(t *testing.T) {
 		}
 	}
 }
+
+type retryOnceRepository struct {
+	SessionRepository
+}
+
+func (r *retryOnceRepository) Update(ctx context.Context, id string, change func(*Session) error) error {
+	snapshot, err := r.SessionRepository.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	if err := change(snapshot); err != nil {
+		return err
+	}
+
+	return r.SessionRepository.Update(ctx, id, change)
+}
+
+func TestServiceSessionLifecycle(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, func() time.Time {
+		return now
+	}, func() string {
+		return "id"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.CreateSession(ctx, "a", "Meeting", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.JoinSession(ctx, "id", "b", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	selected, _ := NewTimeRange(now.Add(time.Hour), now.Add(90*time.Minute))
+	availability, _ := NewAvailability([]TimeRange{
+		selected,
+	})
+
+	if err := service.SubmitAvailability(ctx, "id", "a", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	requireErrorKind(t, service.ConfirmSession(ctx, "id", "outsider", selected), Forbidden)
+	requireErrorKind(t, service.ConfirmSession(ctx, "missing", "a", selected), NotFound)
+
+	failure := errors.New("storage failure")
+	repository.failure = failure
+	err = service.ConfirmSession(ctx, "id", "a", selected)
+	requireErrorKind(t, err, Internal)
+
+	if !errors.Is(err, failure) || repository.sessions["id"].Status() != SessionOpen {
+		t.Fatal("failed confirmation lost cause or modified stored session")
+	}
+
+	repository.failure = nil
+
+	if err := service.ConfirmSession(ctx, "id", "b", selected); err != nil {
+		t.Fatal(err)
+	}
+
+	confirmed, ok := repository.sessions["id"].ConfirmedTime()
+	if !ok || !confirmed.Start().Equal(selected.Start()) || !confirmed.End().Equal(selected.End()) {
+		t.Fatal("confirmation was not persisted")
+	}
+
+	requireErrorKind(t, service.ConfirmSession(ctx, "id", "a", selected), InvalidState)
+	requireErrorKind(t, service.RevokeConfirmation(ctx, "id", "outsider"), Forbidden)
+
+	if err := service.RevokeConfirmation(ctx, "id", "b"); err != nil {
+		t.Fatal(err)
+	}
+
+	participant, _ := repository.sessions["id"].FindParticipantByID("a")
+	stored, submitted := participant.Availability()
+	if !submitted || !stored.Contains(selected) || repository.sessions["id"].Status() != SessionOpen {
+		t.Fatal("revocation did not preserve availability")
+	}
+
+	if err := service.SubmitAvailability(ctx, "id", "a", Availability{}); err != nil {
+		t.Fatal(err)
+	}
+
+	requireErrorKind(t, service.ConfirmSession(ctx, "id", "a", selected), InvalidInput)
+
+	if err := service.CancelSession(ctx, "id", "b"); err != nil {
+		t.Fatal(err)
+	}
+
+	requireErrorKind(t, service.CancelSession(ctx, "id", "a"), InvalidState)
+	requireErrorKind(t, service.RevokeConfirmation(ctx, "id", "a"), InvalidState)
+}
+
+func TestConfirmSessionRechecksTimeOnRetry(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	clockCalls := 0
+
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	session, err := NewSession("id", "Meeting", "a", "UTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selected, _ := NewTimeRange(now.Add(time.Hour), now.Add(2*time.Hour))
+	availability, _ := NewAvailability([]TimeRange{
+		selected,
+	})
+
+	if err := session.SubmitAvailability("a", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+
+	service, err := NewService(&retryOnceRepository{
+		SessionRepository: repository,
+	}, func() time.Time {
+		clockCalls++
+
+		return now.Add(time.Duration(clockCalls-1) * 90 * time.Minute)
+	}, func() string {
+		return "unused"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = service.ConfirmSession(ctx, "id", "a", selected)
+	requireErrorKind(t, err, InvalidInput)
+
+	if clockCalls != 2 || repository.sessions["id"].Status() != SessionOpen {
+		t.Fatal("retry did not recheck time or changed stored state")
+	}
+}
