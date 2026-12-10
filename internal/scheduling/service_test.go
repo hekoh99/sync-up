@@ -67,6 +67,29 @@ func (r *membershipTestRepository) Get(ctx context.Context, id string) (*Session
 	return copyTestSession(session), nil
 }
 
+func (r *membershipTestRepository) FindByParticipant(ctx context.Context, userID string) ([]*Session, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if r.failure != nil {
+		return nil, r.failure
+	}
+
+	var sessions []*Session
+
+	for _, session := range r.sessions {
+		if _, ok := session.FindParticipantByID(userID); ok {
+			sessions = append(sessions, copyTestSession(session))
+		}
+	}
+
+	return sessions, nil
+}
+
 func (r *membershipTestRepository) Update(ctx context.Context, id string, change func(*Session) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -762,5 +785,279 @@ func TestConfirmSessionRechecksTimeOnRetry(t *testing.T) {
 
 	if clockCalls != 2 || repository.sessions["id"].Status() != SessionOpen {
 		t.Fatal("retry did not recheck time or changed stored state")
+	}
+}
+
+func TestGetActiveSessions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	clockCalls := 0
+
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, func() time.Time {
+		clockCalls++
+
+		return now
+	}, func() string {
+		return "unused"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newSession := func(id string) *Session {
+		session, err := NewSession(id, id, "user", "Asia/Seoul")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return session
+	}
+
+	open := newSession("open")
+	if err := open.Join("other", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := open.SubmitAvailability("other", Availability{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.Create(ctx, open); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, item := range []struct {
+		id    string
+		start time.Duration
+		end   time.Duration
+	}{
+		{
+			id:    "future",
+			start: 2 * time.Hour,
+			end:   3 * time.Hour,
+		},
+		{
+			id:    "ongoing",
+			start: -time.Hour,
+			end:   time.Hour,
+		},
+		{
+			id:    "ends-now",
+			start: -time.Hour,
+			end:   0,
+		},
+		{
+			id:    "ended",
+			start: -2 * time.Hour,
+			end:   -time.Hour,
+		},
+	} {
+		session := newSession(item.id)
+		meeting, err := NewTimeRange(now.Add(item.start), now.Add(item.end))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		availability, err := NewAvailability([]TimeRange{
+			meeting,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := session.SubmitAvailability("user", availability); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := session.Confirm("user", meeting, meeting.Start()); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := repository.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cancelled := newSession("cancelled")
+	if err := cancelled.Cancel("user"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.Create(ctx, cancelled); err != nil {
+		t.Fatal(err)
+	}
+
+	left := newSession("left")
+	if err := left.Leave("user"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.Create(ctx, left); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := service.GetActiveSessions(ctx, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if clockCalls != 1 || len(result.Open) != 1 || result.Open[0].SessionID != "open" || result.Open[0].ParticipantCount != 2 || result.Open[0].SubmittedParticipantCount != 1 || result.Open[0].RequesterHasSubmitted {
+		t.Fatalf("unexpected open sessions: %+v; clock calls: %d", result.Open, clockCalls)
+	}
+
+	if len(result.Confirmed) != 2 || result.Confirmed[0].SessionID != "ongoing" || result.Confirmed[1].SessionID != "future" || result.Confirmed[0].RequesterTimeZone != "Asia/Seoul" {
+		t.Fatalf("unexpected confirmed sessions: %+v", result.Confirmed)
+	}
+
+	if repository.sessions["ended"].Status() != SessionConfirmed || repository.sessions["ends-now"].Status() != SessionConfirmed {
+		t.Fatal("query changed meeting status")
+	}
+
+	if err := service.RevokeConfirmation(ctx, "future", "user"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.CancelSession(ctx, "ongoing", "user"); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err = service.GetActiveSessions(ctx, "user")
+	if err != nil || len(result.Open) != 2 || len(result.Confirmed) != 0 {
+		t.Fatalf("lifecycle changes not reflected: %+v, %v", result, err)
+	}
+
+	empty, err := service.GetActiveSessions(ctx, "outsider")
+	if err != nil || empty.Open == nil || empty.Confirmed == nil || len(empty.Open) != 0 || len(empty.Confirmed) != 0 {
+		t.Fatalf("unexpected empty result: %+v, %v", empty, err)
+	}
+
+	failure := errors.New("storage unavailable")
+	repository.failure = failure
+	_, err = service.GetActiveSessions(ctx, "user")
+	requireErrorKind(t, err, Internal)
+
+	if !errors.Is(err, failure) {
+		t.Fatal("repository cause was lost")
+	}
+}
+
+func TestGetActiveSessionsOrdering(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, func() time.Time {
+		return now
+	}, func() string {
+		return "unused"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, item := range []struct {
+		id        string
+		title     string
+		submitted bool
+	}{
+		{
+			id:        "submitted-a",
+			title:     "A",
+			submitted: true,
+		},
+		{
+			id:    "unsubmitted-z",
+			title: "Z",
+		},
+		{
+			id:    "unsubmitted-b",
+			title: "A",
+		},
+		{
+			id:    "unsubmitted-a",
+			title: "A",
+		},
+	} {
+		session, err := NewSession(item.id, item.title, "user", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if item.submitted {
+			if err := session.SubmitAvailability("user", Availability{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := repository.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	meeting, err := NewTimeRange(now.Add(time.Hour), now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	availability, err := NewAvailability([]TimeRange{
+		meeting,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []string{
+		"confirmed-b",
+		"confirmed-a",
+	} {
+		session, err := NewSession(id, id, "user", "UTC")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := session.SubmitAvailability("user", availability); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := session.Confirm("user", meeting, now); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := repository.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result, err := service.GetActiveSessions(ctx, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantOpen := []string{
+		"unsubmitted-a",
+		"unsubmitted-b",
+		"unsubmitted-z",
+		"submitted-a",
+	}
+
+	if len(result.Open) != len(wantOpen) {
+		t.Fatalf("unexpected open sessions: %+v", result.Open)
+	}
+
+	for i, id := range wantOpen {
+		if result.Open[i].SessionID != id {
+			t.Fatalf("unexpected open ordering: %+v", result.Open)
+		}
+	}
+
+	if len(result.Confirmed) != 2 || result.Confirmed[0].SessionID != "confirmed-a" || result.Confirmed[1].SessionID != "confirmed-b" {
+		t.Fatalf("unexpected confirmed ordering: %+v", result.Confirmed)
 	}
 }

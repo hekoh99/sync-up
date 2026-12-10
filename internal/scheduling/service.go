@@ -133,6 +133,88 @@ func (s *Service) GetSession(ctx context.Context, sessionID, userID string) (Ses
 	return details, nil
 }
 
+func (s *Service) GetActiveSessions(ctx context.Context, userID string) (ActiveSessionsDTO, error) {
+	now := s.now()
+
+	sessions, err := s.repository.FindByParticipant(ctx, userID)
+	if err != nil {
+		return ActiveSessionsDTO{}, serviceRepositoryError("Service.GetActiveSessions", err)
+	}
+
+	result := ActiveSessionsDTO{
+		Open:      make([]OpenSessionSummaryDTO, 0),
+		Confirmed: make([]ConfirmedSessionSummaryDTO, 0),
+	}
+
+	for _, session := range sessions {
+		participant, ok := session.FindParticipantByID(userID)
+		if !ok {
+			continue
+		}
+
+		switch session.Status() {
+		case SessionOpen:
+			participantCount := session.ParticipantCount()
+			_, submitted := participant.Availability()
+
+			result.Open = append(result.Open, OpenSessionSummaryDTO{
+				SessionID:                 session.ID(),
+				Title:                     session.Title(),
+				ParticipantCount:          participantCount,
+				SubmittedParticipantCount: participantCount - len(session.UnsubmittedUserIDs()),
+				RequesterHasSubmitted:     submitted,
+			})
+		case SessionConfirmed:
+			confirmed, ok := session.ConfirmedTime()
+			if !ok {
+				return ActiveSessionsDTO{}, newError(
+					Internal,
+					"Service.GetActiveSessions",
+					"confirmed session has no confirmed time",
+				)
+			}
+
+			if !confirmed.End().After(now) {
+				continue
+			}
+
+			result.Confirmed = append(result.Confirmed, ConfirmedSessionSummaryDTO{
+				SessionID:         session.ID(),
+				Title:             session.Title(),
+				ParticipantCount:  session.ParticipantCount(),
+				ConfirmedTime:     toTimeRangeDTO(confirmed),
+				RequesterTimeZone: participant.TimeZone(),
+			})
+		}
+	}
+
+	sort.Slice(result.Open, func(i, j int) bool {
+		left, right := result.Open[i], result.Open[j]
+
+		if left.RequesterHasSubmitted != right.RequesterHasSubmitted {
+			return !left.RequesterHasSubmitted
+		}
+
+		if left.Title != right.Title {
+			return left.Title < right.Title
+		}
+
+		return left.SessionID < right.SessionID
+	})
+
+	sort.Slice(result.Confirmed, func(i, j int) bool {
+		left, right := result.Confirmed[i], result.Confirmed[j]
+
+		if !left.ConfirmedTime.Start.Equal(right.ConfirmedTime.Start) {
+			return left.ConfirmedTime.Start.Before(right.ConfirmedTime.Start)
+		}
+
+		return left.SessionID < right.SessionID
+	})
+
+	return result, nil
+}
+
 func (s *Service) UpdateTitle(ctx context.Context, sessionID, userID, title string) error {
 	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
 		return session.SetTitle(userID, title)
