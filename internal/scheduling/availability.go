@@ -3,6 +3,7 @@ package scheduling
 import (
 	"errors"
 	"sort"
+	"time"
 )
 
 // Availability는 참가자의 사용 가능한 범위의 정규화된 컬렉션. 0은 가능한 시간이 없다는 뜻(미제출과 구분)
@@ -42,4 +43,64 @@ func NewAvailability(ranges []TimeRange) (Availability, error) {
 
 func (a Availability) Ranges() []TimeRange {
 	return append([]TimeRange(nil), a.ranges...)
+}
+
+// IsEmpty reports whether there are no available ranges.
+func (a Availability) IsEmpty() bool {
+	return len(a.ranges) == 0
+}
+
+// Contains reports whether the entire valid range is available.
+func (a Availability) Contains(selected TimeRange) bool {
+	if !selected.IsValid() {
+		return false
+	}
+
+	for _, r := range a.ranges {
+		if !selected.start.Before(r.start) && !selected.end.After(r.end) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// From returns the availability at or after now.
+func (a Availability) From(now time.Time) Availability {
+	var result Availability
+
+	for _, r := range a.ranges {
+		if !r.end.After(now) {
+			continue
+		}
+
+		if r.start.Before(now) {
+			r.start = now.UTC()
+		}
+
+		result.ranges = append(result.ranges, r)
+	}
+
+	return result
+}
+
+// Intersect returns the ranges shared by both availabilities.
+func (a Availability) Intersect(b Availability) Availability {
+	var result Availability
+
+	for i, j := 0, 0; i < len(a.ranges) && j < len(b.ranges); {
+		left, right := a.ranges[i], b.ranges[j]
+
+		if overlap, ok := left.Intersect(right); ok {
+			result.ranges = append(result.ranges, overlap)
+		}
+
+		if left.end.Before(right.end) {
+			i++
+		} else {
+			j++
+		}
+	}
+
+	return result
 }

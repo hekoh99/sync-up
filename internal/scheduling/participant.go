@@ -1,1 +1,80 @@
 package scheduling
+
+import (
+	"errors"
+	"strings"
+	"time"
+)
+
+// Participant stores session-specific identity, display time zone and submission state.
+// Session membership, authorization and lifecycle rules are enforced by the session.
+type Participant struct {
+	userID       string
+	timeZone     string
+	availability Availability
+	submitted    bool
+}
+
+func NewParticipant(userID, timeZone string) (Participant, error) {
+	if strings.TrimSpace(userID) == "" {
+		return Participant{}, errors.New("user ID must not be empty")
+	}
+
+	p := Participant{
+		userID: userID,
+	}
+	if err := p.SetTimeZone(timeZone); err != nil {
+		return Participant{}, err
+	}
+	return p, nil
+}
+
+// SetTimeZone changes the display zone without changing registered instants.
+func (p *Participant) SetTimeZone(name string) error {
+	// Local depends on the server environment and is not an IANA identifier.
+	if name == "" || name == "Local" {
+		return errors.New("time zone must be an IANA time zone identifier")
+	}
+
+	if _, err := time.LoadLocation(name); err != nil {
+		return errors.New("time zone must be an IANA time zone identifier")
+	}
+	p.timeZone = name
+
+	return nil
+}
+
+func (p Participant) UserID() string {
+	return p.userID
+}
+
+func (p Participant) TimeZone() string {
+	return p.timeZone
+}
+
+// Availability returns the complete registered availability and submission status.
+func (p Participant) Availability() (Availability, bool) {
+	return p.availability, p.submitted
+}
+
+func (p *Participant) SubmitAvailability(availability Availability) error {
+	for _, r := range availability.ranges {
+		if !r.IsValid() {
+			return errors.New("invalid availability range")
+		}
+	}
+
+	p.availability = availability
+	p.submitted = true
+
+	return nil
+}
+
+// AvailabilityFrom returns the submitted availability clipped to the given instant,
+// suitable for editing. The boolean distinguishes unsubmitted from submitted empty.
+func (p Participant) AvailabilityFrom(now time.Time) (Availability, bool) {
+	if !p.submitted {
+		return Availability{}, false
+	}
+	return p.availability.From(now), true
+}

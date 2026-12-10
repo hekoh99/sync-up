@@ -90,9 +90,9 @@
 - The result is returned as a normalized collection of TimeRanges.
 - If no common availability exists, an empty collection is returned.
 - When querying common availability, any portion of a time range before the current instant is excluded.
-- Results can be filtered by a minimum duration.
+- The application layer may filter results by a minimum duration.
 - The minimum duration is a query parameter rather than a fixed attribute of a Session.
-- The default minimum duration for queries is one hour.
+- The default minimum duration for application queries is one hour.
 
 ### Overlap and Confirmation
 
