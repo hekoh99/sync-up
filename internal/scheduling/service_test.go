@@ -445,3 +445,174 @@ func TestGetSessionClipsAndOrdersParticipants(t *testing.T) {
 		t.Fatal("query modified stored availability")
 	}
 }
+
+func TestServiceAvailabilityManagement(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	clockCalls := 0
+
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, func() time.Time {
+		clockCalls++
+
+		return now
+	}, func() string {
+		return "id"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.CreateSession(ctx, "a", "Meeting", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.JoinSession(ctx, "id", "b", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	initial, err := service.GetMyAvailability(ctx, "id", "a")
+	if err != nil || initial.Submitted || initial.Ranges == nil || len(initial.Ranges) != 0 {
+		t.Fatalf("unsubmitted result: %+v, %v", initial, err)
+	}
+
+	common, err := service.GetCommonAvailability(ctx, "id", "a", nil)
+	if err != nil || common.SubmittedParticipantCount != 0 || common.HasCommonAvailability || len(common.Ranges) != 0 || len(common.UnsubmittedUserIDs) != 2 {
+		t.Fatalf("no submissions: %+v, %v", common, err)
+	}
+
+	_, err = service.GetMyAvailability(ctx, "id", "outsider")
+	requireErrorKind(t, err, Forbidden)
+
+	_, err = service.GetCommonAvailability(ctx, "id", "outsider", nil)
+	requireErrorKind(t, err, Forbidden)
+
+	_, err = service.GetMyAvailability(ctx, "missing", "a")
+	requireErrorKind(t, err, NotFound)
+
+	negative := -time.Second
+	_, err = service.GetCommonAvailability(ctx, "id", "a", &negative)
+	requireErrorKind(t, err, InvalidInput)
+
+	past, _ := NewTimeRange(now.Add(-2*time.Hour), now.Add(-time.Hour))
+	short, _ := NewTimeRange(now.Add(-30*time.Minute), now.Add(30*time.Minute))
+	oneHour, _ := NewTimeRange(now.Add(time.Hour), now.Add(2*time.Hour))
+	availability, _ := NewAvailability([]TimeRange{
+		past,
+		short,
+		oneHour,
+	})
+
+	beforeSubmission := clockCalls
+	if err := service.SubmitAvailability(ctx, "id", "a", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	if clockCalls != beforeSubmission {
+		t.Fatal("submission called the clock")
+	}
+
+	storedParticipant, _ := repository.sessions["id"].FindParticipantByID("a")
+	stored, _ := storedParticipant.Availability()
+	if len(stored.Ranges()) != 3 || !stored.Ranges()[0].Start().Equal(past.Start()) {
+		t.Fatal("submission clipped past availability")
+	}
+
+	myAvailability, err := service.GetMyAvailability(ctx, "id", "a")
+	if err != nil || !myAvailability.Submitted || len(myAvailability.Ranges) != 2 || !myAvailability.Ranges[0].Start.Equal(now) {
+		t.Fatalf("clipped availability: %+v, %v", myAvailability, err)
+	}
+
+	common, err = service.GetCommonAvailability(ctx, "id", "b", nil)
+	if err != nil || common.SubmittedParticipantCount != 1 || !common.HasCommonAvailability || len(common.Ranges) != 1 || !common.Ranges[0].Start.Equal(oneHour.Start()) || len(common.UnsubmittedUserIDs) != 1 {
+		t.Fatalf("default minimum: %+v, %v", common, err)
+	}
+
+	zero := time.Duration(0)
+	common, err = service.GetCommonAvailability(ctx, "id", "a", &zero)
+	if err != nil || len(common.Ranges) != 2 {
+		t.Fatalf("zero minimum: %+v, %v", common, err)
+	}
+
+	large := 3 * time.Hour
+	common, err = service.GetCommonAvailability(ctx, "id", "a", &large)
+	if err != nil || !common.HasCommonAvailability || len(common.Ranges) != 0 {
+		t.Fatalf("filtered overlap: %+v, %v", common, err)
+	}
+
+	if err := service.SubmitAvailability(ctx, "id", "b", Availability{}); err != nil {
+		t.Fatal(err)
+	}
+
+	common, err = service.GetCommonAvailability(ctx, "id", "a", &zero)
+	if err != nil || common.SubmittedParticipantCount != 2 || common.HasCommonAvailability || len(common.Ranges) != 0 {
+		t.Fatalf("empty submission: %+v, %v", common, err)
+	}
+
+	requireErrorKind(t, service.SubmitAvailability(ctx, "id", "outsider", availability), Forbidden)
+	requireErrorKind(t, service.SubmitAvailability(ctx, "missing", "a", availability), NotFound)
+
+	failure := errors.New("storage unavailable")
+	repository.failure = failure
+	err = service.SubmitAvailability(ctx, "id", "a", Availability{})
+	requireErrorKind(t, err, Internal)
+
+	if !errors.Is(err, failure) {
+		t.Fatal("storage cause lost")
+	}
+
+	repository.failure = nil
+	storedParticipant, _ = repository.sessions["id"].FindParticipantByID("a")
+	stored, _ = storedParticipant.Availability()
+	if len(stored.Ranges()) != 3 {
+		t.Fatal("failed submission modified stored availability")
+	}
+}
+
+func TestServiceConcurrentAvailabilitySubmissions(t *testing.T) {
+	ctx := context.Background()
+	repository := &membershipTestRepository{
+		sessions: make(map[string]*Session),
+	}
+
+	service, err := NewService(repository, time.Now, func() string {
+		return "id"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.CreateSession(ctx, "a", "Meeting", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.JoinSession(ctx, "id", "b", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	results := make(chan error, 2)
+
+	for _, id := range []string{
+		"a",
+		"b",
+	} {
+		go func() {
+			results <- service.SubmitAvailability(ctx, "id", id, Availability{})
+		}()
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, participant := range repository.sessions["id"].Participants() {
+		if _, submitted := participant.Availability(); !submitted {
+			t.Fatalf("submission lost for %s", participant.UserID())
+		}
+	}
+}

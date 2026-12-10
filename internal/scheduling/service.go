@@ -155,6 +155,89 @@ func (s *Service) UpdateTimeZone(ctx context.Context, sessionID, userID, timeZon
 	return nil
 }
 
+func (s *Service) GetMyAvailability(ctx context.Context, sessionID, userID string) (ParticipantAvailabilityDTO, error) {
+	session, err := s.repository.Get(ctx, sessionID)
+	if err != nil {
+		return ParticipantAvailabilityDTO{}, serviceRepositoryError("Service.GetMyAvailability", err)
+	}
+
+	participant, ok := session.FindParticipantByID(userID)
+	if !ok {
+		return ParticipantAvailabilityDTO{}, newError(
+			Forbidden,
+			"Service.GetMyAvailability",
+			"user is not a participant",
+		)
+	}
+
+	availability, submitted := participant.AvailabilityFrom(s.now())
+
+	return toParticipantAvailabilityDTO(availability, submitted), nil
+}
+
+func (s *Service) SubmitAvailability(ctx context.Context, sessionID, userID string, availability Availability) error {
+	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		return session.SubmitAvailability(userID, availability)
+	})
+	if err != nil {
+		return serviceRepositoryError("Service.SubmitAvailability", err)
+	}
+
+	return nil
+}
+
+// GetCommonAvailability uses a one-hour minimum when minimumDuration is nil.
+// An explicit zero returns all common ranges.
+func (s *Service) GetCommonAvailability(
+	ctx context.Context,
+	sessionID, userID string,
+	minimumDuration *time.Duration,
+) (CommonAvailabilityDTO, error) {
+	session, err := s.repository.Get(ctx, sessionID)
+	if err != nil {
+		return CommonAvailabilityDTO{}, serviceRepositoryError("Service.GetCommonAvailability", err)
+	}
+
+	if _, ok := session.FindParticipantByID(userID); !ok {
+		return CommonAvailabilityDTO{}, newError(
+			Forbidden,
+			"Service.GetCommonAvailability",
+			"user is not a participant",
+		)
+	}
+
+	minimum := time.Hour
+	if minimumDuration != nil {
+		minimum = *minimumDuration
+	}
+
+	if minimum < 0 {
+		return CommonAvailabilityDTO{}, newError(
+			InvalidInput,
+			"Service.GetCommonAvailability",
+			"minimum duration must not be negative",
+		)
+	}
+
+	common := session.CommonAvailability(s.now())
+	unsubmitted := session.UnsubmittedUserIDs()
+	ranges := common.Ranges()
+	filtered := make([]TimeRangeDTO, 0, len(ranges))
+
+	for _, r := range ranges {
+		if r.Duration() >= minimum {
+			filtered = append(filtered, toTimeRangeDTO(r))
+		}
+	}
+
+	return CommonAvailabilityDTO{
+		SubmittedParticipantCount: session.ParticipantCount() - len(unsubmitted),
+		HasCommonAvailability:     !common.IsEmpty(),
+		Ranges:                    filtered,
+		UnsubmittedUserIDs:        unsubmitted,
+	}, nil
+}
+
 func serviceRepositoryError(op string, err error) error {
 	var classified *Error
 

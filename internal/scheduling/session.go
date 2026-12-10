@@ -86,6 +86,10 @@ func (s *Session) Participants() []Participant {
 	return participants
 }
 
+func (s *Session) ParticipantCount() int {
+	return len(s.participants)
+}
+
 func (s *Session) requireParticipant(userID string) error {
 	if _, ok := s.participants[userID]; !ok {
 		return newError(
