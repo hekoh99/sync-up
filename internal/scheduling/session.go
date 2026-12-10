@@ -1,7 +1,6 @@
 package scheduling
 
 import (
-	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -27,7 +26,11 @@ type Session struct {
 
 func NewSession(id, title, creatorID, timeZone string) (*Session, error) {
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(title) == "" {
-		return nil, errors.New("session ID and title must not be empty")
+		return nil, newError(
+			InvalidInput,
+			"NewSession",
+			"session ID and title must not be empty",
+		)
 	}
 
 	creator, err := NewParticipant(creatorID, timeZone)
@@ -66,15 +69,30 @@ func (s *Session) ConfirmedTime() (TimeRange, bool) {
 	return s.confirmed, s.status == SessionConfirmed
 }
 
-func (s *Session) Participant(userID string) (Participant, bool) {
+func (s *Session) FindParticipantByID(userID string) (Participant, bool) {
 	participant, ok := s.participants[userID]
 
 	return participant, ok
 }
 
+// 현 참여자를 반환
+func (s *Session) Participants() []Participant {
+	participants := make([]Participant, 0, len(s.participants))
+
+	for _, participant := range s.participants {
+		participants = append(participants, participant)
+	}
+
+	return participants
+}
+
 func (s *Session) requireParticipant(userID string) error {
 	if _, ok := s.participants[userID]; !ok {
-		return errors.New("user is not a participant")
+		return newError(
+			Forbidden,
+			"Session.requireParticipant",
+			"user is not a participant",
+		)
 	}
 
 	return nil
@@ -82,7 +100,11 @@ func (s *Session) requireParticipant(userID string) error {
 
 func (s *Session) requireOpenParticipant(userID string) error {
 	if s.status != SessionOpen {
-		return errors.New("session is not open")
+		return newError(
+			InvalidState,
+			"Session.requireOpenParticipant",
+			"session is not open",
+		)
 	}
 
 	return s.requireParticipant(userID)
@@ -90,11 +112,19 @@ func (s *Session) requireOpenParticipant(userID string) error {
 
 func (s *Session) Join(userID, timeZone string) error {
 	if s.status != SessionOpen {
-		return errors.New("session is not open")
+		return newError(
+			InvalidState,
+			"Session.Join",
+			"session is not open",
+		)
 	}
 
 	if _, ok := s.participants[userID]; ok {
-		return errors.New("user is already a participant")
+		return newError(
+			Conflict,
+			"Session.Join",
+			"user is already a participant",
+		)
 	}
 
 	participant, err := NewParticipant(userID, timeZone)
@@ -123,7 +153,11 @@ func (s *Session) SetTitle(actorID, title string) error {
 	}
 
 	if strings.TrimSpace(title) == "" {
-		return errors.New("title must not be empty")
+		return newError(
+			InvalidInput,
+			"Session.SetTitle",
+			"title must not be empty",
+		)
 	}
 
 	s.title = title
@@ -209,13 +243,21 @@ func (s *Session) Confirm(actorID string, selected TimeRange, now time.Time) err
 	}
 
 	if !selected.IsValid() {
-		return errors.New("invalid confirmation range")
+		return newError(
+			InvalidInput,
+			"Session.Confirm",
+			"invalid confirmation range",
+		)
 	}
 
 	common := s.CommonAvailability(now)
 
 	if !common.Contains(selected) {
-		return errors.New("confirmation range must be contained in common availability")
+		return newError(
+			InvalidInput,
+			"Session.Confirm",
+			"confirmation range must be contained in common availability",
+		)
 	}
 
 	s.confirmed = selected
@@ -230,7 +272,11 @@ func (s *Session) RevokeConfirmation(actorID string) error {
 	}
 
 	if s.status != SessionConfirmed {
-		return errors.New("session is not confirmed")
+		return newError(
+			InvalidState,
+			"Session.RevokeConfirmation",
+			"session is not confirmed",
+		)
 	}
 
 	s.confirmed = TimeRange{}
@@ -245,7 +291,11 @@ func (s *Session) Cancel(actorID string) error {
 	}
 
 	if s.status != SessionOpen && s.status != SessionConfirmed {
-		return errors.New("session is already cancelled")
+		return newError(
+			InvalidState,
+			"Session.Cancel",
+			"session is already cancelled",
+		)
 	}
 
 	s.confirmed = TimeRange{}

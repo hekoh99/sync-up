@@ -1,7 +1,6 @@
 package scheduling
 
 import (
-	"errors"
 	"strings"
 	"time"
 )
@@ -17,7 +16,11 @@ type Participant struct {
 
 func NewParticipant(userID, timeZone string) (Participant, error) {
 	if strings.TrimSpace(userID) == "" {
-		return Participant{}, errors.New("user ID must not be empty")
+		return Participant{}, newError(
+			InvalidInput,
+			"NewParticipant",
+			"user ID must not be empty",
+		)
 	}
 
 	p := Participant{
@@ -33,11 +36,20 @@ func NewParticipant(userID, timeZone string) (Participant, error) {
 func (p *Participant) SetTimeZone(name string) error {
 	// Local depends on the server environment and is not an IANA identifier.
 	if name == "" || name == "Local" {
-		return errors.New("time zone must be an IANA time zone identifier")
+		return newError(
+			InvalidInput,
+			"Participant.SetTimeZone",
+			"time zone must be an IANA time zone identifier",
+		)
 	}
 
 	if _, err := time.LoadLocation(name); err != nil {
-		return errors.New("time zone must be an IANA time zone identifier")
+		return wrapError(
+			InvalidInput,
+			"Participant.SetTimeZone",
+			"time zone must be an IANA time zone identifier",
+			err,
+		)
 	}
 	p.timeZone = name
 
@@ -60,7 +72,11 @@ func (p Participant) Availability() (Availability, bool) {
 func (p *Participant) SubmitAvailability(availability Availability) error {
 	for _, r := range availability.ranges {
 		if !r.IsValid() {
-			return errors.New("invalid availability range")
+			return newError(
+				InvalidInput,
+				"Participant.SubmitAvailability",
+				"invalid availability range",
+			)
 		}
 	}
 

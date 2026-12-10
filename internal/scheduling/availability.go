@@ -1,7 +1,6 @@
 package scheduling
 
 import (
-	"errors"
 	"sort"
 	"time"
 )
@@ -19,7 +18,11 @@ func NewAvailability(ranges []TimeRange) (Availability, error) {
 	sorted := append([]TimeRange(nil), ranges...)
 	for _, r := range sorted {
 		if !r.IsValid() {
-			return Availability{}, errors.New("availability contains an invalid time range")
+			return Availability{}, newError(
+				InvalidInput,
+				"NewAvailability",
+				"availability contains an invalid time range",
+			)
 		}
 	}
 	sort.Slice(sorted, func(i, j int) bool {

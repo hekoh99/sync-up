@@ -1,7 +1,6 @@
 package scheduling
 
 import (
-	"errors"
 	"time"
 )
 
@@ -15,7 +14,9 @@ func NewTimeRange(
 	end time.Time,
 ) (TimeRange, error) {
 	if !start.Before(end) {
-		return TimeRange{}, errors.New(
+		return TimeRange{}, newError(
+			InvalidInput,
+			"NewTimeRange",
 			"start must be before end",
 		)
 	}
