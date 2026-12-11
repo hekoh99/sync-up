@@ -1061,3 +1061,108 @@ func TestGetActiveSessionsOrdering(t *testing.T) {
 		t.Fatalf("unexpected confirmed ordering: %+v", result.Confirmed)
 	}
 }
+
+func TestReconstitutionPreservesStateWithoutTransitions(t *testing.T) {
+	start := time.Date(1900, 1, 1, 0, 0, 0, 123, time.UTC)
+	r, _ := NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := NewAvailability([]TimeRange{
+		r,
+	})
+
+	participant, err := ReconstituteParticipant(ParticipantState{
+		UserID:       "member",
+		TimeZone:     "Asia/Seoul",
+		Availability: availability,
+		Submitted:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	participants := []Participant{
+		participant,
+	}
+
+	session, err := ReconstituteSession(SessionState{
+		ID:           "id",
+		CreatorID:    "former-creator",
+		Title:        "Meeting",
+		Status:       SessionConfirmed,
+		Participants: participants,
+		Confirmed:    &r,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	participants[0] = Participant{}
+	r = TimeRange{}
+
+	stored, ok := session.FindParticipantByID("member")
+	if !ok || session.CreatorID() != "former-creator" {
+		t.Fatal("participant or creator lost")
+	}
+
+	storedAvailability, submitted := stored.Availability()
+	if !submitted || !storedAvailability.Ranges()[0].Start().Equal(start) {
+		t.Fatal("historical availability lost")
+	}
+
+	confirmed, ok := session.ConfirmedTime()
+	if !ok || !confirmed.Start().Equal(start) {
+		t.Fatal("confirmed time was not copied")
+	}
+
+	for _, status := range []SessionStatus{
+		SessionOpen,
+		SessionCancelled,
+	} {
+		empty, err := ReconstituteSession(SessionState{
+			ID:        "empty",
+			CreatorID: "former",
+			Status:    status,
+		})
+		if err != nil || empty.ParticipantCount() != 0 || empty.Status() != status {
+			t.Fatalf("empty session: %v, %v", empty, err)
+		}
+	}
+
+	emptySubmission, err := ReconstituteParticipant(ParticipantState{
+		UserID:    "empty",
+		TimeZone:  "UTC",
+		Submitted: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, submitted = emptySubmission.Availability()
+	if !submitted {
+		t.Fatal("submitted empty availability lost")
+	}
+
+	_, err = ReconstituteParticipant(ParticipantState{
+		UserID:       "invalid",
+		TimeZone:     "UTC",
+		Availability: availability,
+	})
+	requireErrorKind(t, err, InvalidInput)
+
+	_, err = ReconstituteSession(SessionState{
+		ID:        "invalid",
+		CreatorID: "creator",
+		Status:    SessionConfirmed,
+	})
+	requireErrorKind(t, err, InvalidInput)
+
+	_, err = ReconstituteSession(SessionState{
+		ID:        "duplicate",
+		CreatorID: "creator",
+		Status:    SessionOpen,
+		Participants: []Participant{
+			participant,
+			participant,
+		},
+	})
+	requireErrorKind(t, err, InvalidInput)
+}

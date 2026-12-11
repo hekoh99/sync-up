@@ -307,3 +307,81 @@ func (s *Session) Cancel(actorID string) error {
 
 	return nil
 }
+
+// SessionState describes an existing session independently of storage.
+type SessionState struct {
+	ID           string
+	CreatorID    string
+	Title        string
+	Status       SessionStatus
+	Participants []Participant
+	Confirmed    *TimeRange
+}
+
+// ReconstituteSession restores structural state without executing transitions.
+func ReconstituteSession(state SessionState) (*Session, error) {
+	if strings.TrimSpace(state.ID) == "" || strings.TrimSpace(state.CreatorID) == "" {
+		return nil, newError(
+			InvalidInput,
+			"ReconstituteSession",
+			"session ID and creator ID are required",
+		)
+	}
+
+	switch state.Status {
+	case SessionOpen, SessionCancelled:
+		if state.Confirmed != nil {
+			return nil, newError(
+				InvalidInput,
+				"ReconstituteSession",
+				"only confirmed sessions may have a confirmed time",
+			)
+		}
+	case SessionConfirmed:
+		if state.Confirmed == nil || !state.Confirmed.IsValid() {
+			return nil, newError(
+				InvalidInput,
+				"ReconstituteSession",
+				"confirmed sessions require a valid confirmed time",
+			)
+		}
+	default:
+		return nil, newError(
+			InvalidInput,
+			"ReconstituteSession",
+			"invalid session status",
+		)
+	}
+
+	participants := make(map[string]Participant, len(state.Participants))
+
+	for _, participant := range state.Participants {
+		if _, exists := participants[participant.UserID()]; exists {
+			return nil, newError(
+				InvalidInput,
+				"ReconstituteSession",
+				"duplicate participant ID",
+			)
+		}
+
+		if err := participant.validate(); err != nil {
+			return nil, err
+		}
+
+		participants[participant.UserID()] = participant
+	}
+
+	session := &Session{
+		id:           state.ID,
+		creatorID:    state.CreatorID,
+		title:        state.Title,
+		status:       state.Status,
+		participants: participants,
+	}
+
+	if state.Confirmed != nil {
+		session.confirmed = *state.Confirmed
+	}
+
+	return session, nil
+}

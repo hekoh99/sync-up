@@ -340,3 +340,38 @@ func TestAvailabilityContains(t *testing.T) {
 		t.Fatal("empty availability contains a range")
 	}
 }
+
+func TestReconstituteSessionRejectsInvalidParticipants(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r, err := NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	availability, err := NewAvailability([]TimeRange{
+		r,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, participant := range []Participant{
+		{},
+		{
+			userID:       "user",
+			timeZone:     "UTC",
+			availability: availability,
+		},
+	} {
+		_, err := ReconstituteSession(SessionState{
+			ID:        "session",
+			CreatorID: "creator",
+			Status:    SessionOpen,
+			Participants: []Participant{
+				participant,
+			},
+		})
+
+		requireErrorKind(t, err, InvalidInput)
+	}
+}

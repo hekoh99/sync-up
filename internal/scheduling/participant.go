@@ -94,3 +94,47 @@ func (p Participant) AvailabilityFrom(now time.Time) (Availability, bool) {
 	}
 	return p.availability.From(now), true
 }
+
+// ParticipantState describes an existing participant independently of storage.
+type ParticipantState struct {
+	UserID       string
+	TimeZone     string
+	Availability Availability
+	Submitted    bool
+}
+
+// ReconstituteParticipant restores a participant without performing a submission.
+func ReconstituteParticipant(state ParticipantState) (Participant, error) {
+	participant := Participant{
+		userID:       state.UserID,
+		timeZone:     state.TimeZone,
+		availability: state.Availability,
+		submitted:    state.Submitted,
+	}
+
+	if err := participant.validate(); err != nil {
+		return Participant{}, err
+	}
+
+	return participant, nil
+}
+
+func (p Participant) validate() error {
+	if strings.TrimSpace(p.userID) == "" || strings.TrimSpace(p.timeZone) == "" {
+		return newError(
+			InvalidInput,
+			"ReconstituteParticipant",
+			"participant ID and time zone are required",
+		)
+	}
+
+	if !p.submitted && !p.availability.IsEmpty() {
+		return newError(
+			InvalidInput,
+			"ReconstituteParticipant",
+			"unsubmitted availability must be empty",
+		)
+	}
+
+	return nil
+}
