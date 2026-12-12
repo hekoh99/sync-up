@@ -17,8 +17,10 @@ import (
 )
 
 type Repository struct {
-	db  *sql.DB
-	orm *gorm.DB
+	writeDB  *sql.DB
+	writeORM *gorm.DB
+	readDB   *sql.DB
+	readORM  *gorm.DB
 }
 
 var _ scheduling.SessionRepository = (*Repository)(nil)
@@ -46,20 +48,15 @@ func Open(path string) (*Repository, error) {
 	query := dsn.Query()
 	query.Set("_busy_timeout", "5000")
 	query.Set("_foreign_keys", "on")
-	// GORM transactions must acquire SQLite's write lock before reading the
-	// aggregate to prevent concurrent updates from overwriting one another.
-	// This setting also serializes read transactions on this connection pool.
 	query.Set("_txlock", "immediate")
 	dsn.RawQuery = query.Encode()
 
 	db, err := sql.Open("sqlite3", dsn.String())
 	if err != nil {
-		return nil, repoError(scheduling.Internal, "sqlite.Open", "open database", err)
+		return nil, repoError(scheduling.Internal, "sqlite.Open", "open writer", err)
 	}
 
-	if path == ":memory:" {
-		db.SetMaxOpenConns(1)
-	}
+	db.SetMaxOpenConns(1)
 
 	if err := migrations.Initialize(db); err != nil {
 		db.Close()
@@ -67,26 +64,88 @@ func Open(path string) (*Repository, error) {
 		return nil, repoError(scheduling.Internal, "sqlite.Open", "initialize schema", err)
 	}
 
-	orm, err := gorm.Open(gormsqlite.New(gormsqlite.Config{
+	if path != ":memory:" {
+		if err := enableWAL(db); err != nil {
+			db.Close()
+
+			return nil, repoError(scheduling.Internal, "sqlite.Open", "enable WAL", err)
+		}
+	}
+
+	orm, err := openGORM(db)
+	if err != nil {
+		db.Close()
+
+		return nil, repoError(scheduling.Internal, "sqlite.Open", "initialize writer", err)
+	}
+
+	repository := &Repository{
+		writeDB:  db,
+		writeORM: orm,
+		readDB:   db,
+		readORM:  orm,
+	}
+
+	// Private in-memory databases cannot use WAL or be shared by separate pools.
+	if path == ":memory:" {
+		return repository, nil
+	}
+
+	query.Set("_txlock", "deferred")
+	query.Set("_query_only", "on")
+	dsn.RawQuery = query.Encode()
+
+	readDB, err := sql.Open("sqlite3", dsn.String())
+	if err != nil {
+		db.Close()
+
+		return nil, repoError(scheduling.Internal, "sqlite.Open", "open reader", err)
+	}
+	readDB.SetMaxOpenConns(4)
+
+	readORM, err := openGORM(readDB)
+	if err != nil {
+		readDB.Close()
+		db.Close()
+
+		return nil, repoError(scheduling.Internal, "sqlite.Open", "initialize reader", err)
+	}
+
+	repository.readDB = readDB
+	repository.readORM = readORM
+
+	return repository, nil
+}
+
+func enableWAL(db *sql.DB) error {
+	var mode string
+
+	if err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+		return err
+	}
+
+	if !strings.EqualFold(mode, "wal") {
+		return errors.New("SQLite did not enable WAL")
+	}
+
+	return nil
+}
+
+func openGORM(db *sql.DB) (*gorm.DB, error) {
+	return gorm.Open(gormsqlite.New(gormsqlite.Config{
 		Conn: db,
 	}), &gorm.Config{
 		Logger:                 logger.Default.LogMode(logger.Silent),
 		SkipDefaultTransaction: true,
 	})
-	if err != nil {
-		db.Close()
-
-		return nil, repoError(scheduling.Internal, "sqlite.Open", "initialize GORM", err)
-	}
-
-	return &Repository{
-		db:  db,
-		orm: orm,
-	}, nil
 }
 
 func (r *Repository) Close() error {
-	return r.db.Close()
+	if r.readDB == r.writeDB {
+		return r.writeDB.Close()
+	}
+
+	return errors.Join(r.readDB.Close(), r.writeDB.Close())
 }
 
 func (r *Repository) Create(ctx context.Context, session *scheduling.Session) error {
@@ -120,7 +179,7 @@ func (r *Repository) Create(ctx context.Context, session *scheduling.Session) er
 func (r *Repository) Get(ctx context.Context, id string) (*scheduling.Session, error) {
 	var session *scheduling.Session
 
-	err := r.orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := r.readORM.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
 		session, err = loadSession(tx, id)
 
@@ -136,7 +195,7 @@ func (r *Repository) Get(ctx context.Context, id string) (*scheduling.Session, e
 func (r *Repository) FindByParticipant(ctx context.Context, userID string) ([]*scheduling.Session, error) {
 	sessions := make([]*scheduling.Session, 0)
 
-	err := r.orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := r.readORM.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var ids []string
 
 		if err := tx.Model(&participantModel{}).Where("user_id = ?", userID).Pluck("session_id", &ids).Error; err != nil {
@@ -166,8 +225,6 @@ func (r *Repository) Update(ctx context.Context, id string, change func(*schedul
 			return readError("sqlite.Update", err)
 		}
 
-		original := captureRecords(session)
-
 		if err := change(session); err != nil {
 			return err
 		}
@@ -180,8 +237,24 @@ func (r *Repository) Update(ctx context.Context, id string, change func(*schedul
 			return err
 		}
 
-		if err := saveChanges(tx, original, session); err != nil {
-			return repoError(scheduling.Internal, "sqlite.Update", "save changes", err)
+		columns := []string{
+			"creator_id",
+			"title",
+			"status",
+			"confirmed_start",
+			"confirmed_end",
+		}
+
+		if err := updateSession(tx, session, columns); err != nil {
+			return repoError(scheduling.Internal, "sqlite.Update", "save session", err)
+		}
+
+		if err := tx.Where("session_id = ?", id).Delete(&participantModel{}).Error; err != nil {
+			return repoError(scheduling.Internal, "sqlite.Update", "replace participants", err)
+		}
+
+		if err := insertParticipants(tx, session); err != nil {
+			return repoError(scheduling.Internal, "sqlite.Update", "save participants", err)
 		}
 
 		return nil
@@ -215,7 +288,7 @@ func validateTimestamps(session *scheduling.Session) error {
 }
 
 func (r *Repository) write(ctx context.Context, op string, action func(*gorm.DB) error) error {
-	err := r.orm.WithContext(ctx).Transaction(action)
+	err := r.writeORM.WithContext(ctx).Transaction(action)
 	if err == nil {
 		return nil
 	}
