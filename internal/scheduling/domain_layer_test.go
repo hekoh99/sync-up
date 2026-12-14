@@ -1,6 +1,7 @@
 package scheduling
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -161,21 +162,22 @@ func TestParticipantSubmissionAndTimeZone(t *testing.T) {
 func TestSessionAvailabilityAndLifecycle(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
-	session, err := NewSession("session", "Meeting", "a", "UTC")
+	session, err := NewSession("session", "group", "Meeting", "creator")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := session.Join("b", "Asia/Seoul"); err != nil {
-		t.Fatal(err)
+	if session.GroupID() != "group" || session.CreatorID() != "creator" ||
+		session.Status() != SessionOpen || session.ParticipantCount() != 0 {
+		t.Fatal("new session must belong to its group without creating availability records")
 	}
 
-	if err := session.Join("c", "UTC"); err != nil {
-		t.Fatal(err)
+	if _, ok := session.ConfirmedTime(); ok {
+		t.Fatal("new session has a confirmed time")
 	}
 
-	if err := session.Join("b", "UTC"); err == nil {
-		t.Fatal("duplicate participant accepted")
+	if err := session.SetTitle("Updated meeting"); err != nil {
+		t.Fatal(err)
 	}
 
 	first, _ := NewTimeRange(now, now.Add(3*time.Hour))
@@ -183,16 +185,15 @@ func TestSessionAvailabilityAndLifecycle(t *testing.T) {
 	firstAvailability, _ := NewAvailability([]TimeRange{first})
 	secondAvailability, _ := NewAvailability([]TimeRange{second})
 
-	if err := session.SubmitAvailability("a", firstAvailability); err != nil {
+	if err := session.SubmitAvailability("a", "UTC", firstAvailability); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := session.SubmitAvailability("b", secondAvailability); err != nil {
+	if err := session.SubmitAvailability("b", "Asia/Seoul", secondAvailability); err != nil {
 		t.Fatal(err)
 	}
 
 	common := session.CommonAvailability(now.Add(time.Hour))
-
 	ranges := common.Ranges()
 	if len(ranges) != 1 || !ranges[0].Start().Equal(now.Add(time.Hour)) || !ranges[0].End().Equal(now.Add(2*time.Hour)) {
 		t.Fatalf("unexpected overlap: %v", ranges)
@@ -205,70 +206,61 @@ func TestSessionAvailabilityAndLifecycle(t *testing.T) {
 	}
 
 	selection, _ := NewTimeRange(now.Add(time.Hour), now.Add(90*time.Minute))
-	if err := session.Confirm("outsider", selection, now); err == nil {
-		t.Fatal("nonparticipant confirmed")
-	}
-
-	unsubmitted := session.UnsubmittedUserIDs()
-	if len(unsubmitted) != 1 || unsubmitted[0] != "c" {
-		t.Fatalf("unsubmitted: %v", unsubmitted)
-	}
-
-	if err := session.Confirm("b", selection, now); err != nil {
+	if err := session.Confirm(selection, now); err != nil {
 		t.Fatal(err)
 	}
 
-	if session.Status() != SessionConfirmed {
-		t.Fatal("session not confirmed")
+	confirmed, ok := session.ConfirmedTime()
+	if session.Status() != SessionConfirmed || !ok || confirmed != selection {
+		t.Fatal("session did not retain its confirmed time")
 	}
 
-	if err := session.Leave("a"); err == nil {
-		t.Fatal("leave allowed while confirmed")
-	}
+	requireErrorKind(t, session.SetTitle("Another title"), InvalidState)
+	requireErrorKind(t, session.SetTimeZone("a", "Asia/Seoul"), InvalidState)
+	requireErrorKind(t, session.SubmitAvailability("a", "UTC", Availability{}), InvalidState)
+	requireErrorKind(t, session.Confirm(selection, now), InvalidState)
 
-	if err := session.SubmitAvailability("a", Availability{}); err == nil {
-		t.Fatal("submission allowed while confirmed")
+	if session.GroupID() != "group" || session.Title() != "Updated meeting" {
+		t.Fatal("confirmation or failed edits changed session identity or title")
 	}
+}
 
-	if err := session.RevokeConfirmation("c"); err != nil {
+// Submission validation will change in the separate availability model refactor.
+func TestSessionPreservesAvailabilitySemantics(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	session, err := NewSession("session", "group", "Meeting", "creator")
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, ok := session.ConfirmedTime(); ok {
-		t.Fatal("revocation did not clear confirmation")
-	}
+	selection, _ := NewTimeRange(now, now.Add(time.Hour))
+	requireErrorKind(t, session.Confirm(selection, now), InvalidInput)
 
-	if err := session.SubmitAvailability("c", Availability{}); err != nil {
+	availability, _ := NewAvailability([]TimeRange{selection})
+	if err := session.SubmitAvailability("a", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
-	common = session.CommonAvailability(now)
-	if len(common.Ranges()) != 0 || len(session.UnsubmittedUserIDs()) != 0 {
-		t.Fatal("empty submission must eliminate common availability")
-	}
-
-	if err := session.Leave("c"); err != nil {
+	if err := session.SubmitAvailability("b", "UTC", Availability{}); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := session.Join("c", "UTC"); err != nil {
+	if !session.CommonAvailability(now).IsEmpty() {
+		t.Fatal("submitted-empty record must still eliminate common availability")
+	}
+
+	if err := session.SubmitAvailability("b", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(session.UnsubmittedUserIDs()) != 1 {
-		t.Fatal("rejoining must reset submission")
+	if session.ParticipantCount() != 2 || !session.CommonAvailability(now).Contains(selection) {
+		t.Fatal("replacement changed record count or lost common availability")
 	}
 
-	if err := session.Cancel("a"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := session.Join("d", "UTC"); err == nil {
-		t.Fatal("cancelled session accepted participant")
-	}
-
-	if err := session.RevokeConfirmation("a"); err == nil {
-		t.Fatal("cancelled session reactivated")
+	requireErrorKind(t, session.SetTimeZone("missing", "UTC"), NotFound)
+	requireErrorKind(t, session.SubmitAvailability("c", "Invalid/Zone", availability), InvalidInput)
+	if session.ParticipantCount() != 2 {
+		t.Fatal("invalid submission created a record")
 	}
 }
 
@@ -365,6 +357,8 @@ func TestReconstituteSessionRejectsInvalidParticipants(t *testing.T) {
 	} {
 		_, err := ReconstituteSession(SessionState{
 			ID:        "session",
+			GroupID:   "group",
+			Title:     "Meeting",
 			CreatorID: "creator",
 			Status:    SessionOpen,
 			Participants: []Participant{
@@ -373,5 +367,298 @@ func TestReconstituteSessionRejectsInvalidParticipants(t *testing.T) {
 		})
 
 		requireErrorKind(t, err, InvalidInput)
+	}
+}
+
+func requireErrorKind(t *testing.T, err error, want ErrorKind) {
+	t.Helper()
+
+	var domainError *Error
+	if !errors.As(err, &domainError) {
+		t.Fatalf("expected scheduling error, got %v", err)
+	}
+
+	if domainError.Kind != want {
+		t.Fatalf("error kind = %q, want %q", domainError.Kind, want)
+	}
+}
+
+func TestDomainErrorKinds(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	_, err := NewTimeRange(now, now)
+	requireErrorKind(t, err, InvalidInput)
+
+	_, err = NewAvailability([]TimeRange{
+		{},
+	})
+	requireErrorKind(t, err, InvalidInput)
+
+	_, err = NewParticipant("", "UTC")
+	requireErrorKind(t, err, InvalidInput)
+
+	_, err = NewParticipant("user", "Invalid/TimeZone")
+	requireErrorKind(t, err, InvalidInput)
+
+	if errors.Unwrap(err) == nil {
+		t.Fatal("time zone lookup cause was lost")
+	}
+
+	_, err = NewSession("id", "", "title", "user")
+	requireErrorKind(t, err, InvalidInput)
+
+	session, err := NewSession("id", "group", "title", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	requireErrorKind(t, session.SetTitle(""), InvalidInput)
+	requireErrorKind(t, session.Confirm(TimeRange{}, now), InvalidInput)
+
+	r, _ := NewTimeRange(now, now.Add(time.Hour))
+	availability, _ := NewAvailability([]TimeRange{r})
+	if err := session.SubmitAvailability("another", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := session.Confirm(r, now); err != nil {
+		t.Fatal(err)
+	}
+
+	requireErrorKind(t, session.SetTitle("new title"), InvalidState)
+	requireErrorKind(t, session.SubmitAvailability("user", "UTC", availability), InvalidState)
+	requireErrorKind(t, session.Confirm(r, now), InvalidState)
+}
+
+func TestNewSessionRequiresIdentityAndTitle(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		id        string
+		groupID   string
+		title     string
+		creatorID string
+	}{
+		{name: "session ID", groupID: "group", title: "Meeting", creatorID: "creator"},
+		{name: "group ID", id: "session", title: "Meeting", creatorID: "creator"},
+		{name: "title", id: "session", groupID: "group", creatorID: "creator"},
+		{name: "creator ID", id: "session", groupID: "group", title: "Meeting"},
+		{name: "blank group ID", id: "session", groupID: " \t", title: "Meeting", creatorID: "creator"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewSession(tc.id, tc.groupID, tc.title, tc.creatorID)
+			requireErrorKind(t, err, InvalidInput)
+		})
+	}
+}
+
+func TestReconstituteSession(t *testing.T) {
+	start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	confirmed, _ := NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := NewAvailability([]TimeRange{confirmed})
+	participant, err := ReconstituteParticipant(ParticipantState{
+		UserID:       "submitter",
+		TimeZone:     "Asia/Seoul",
+		Availability: availability,
+		Submitted:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, status := range []SessionStatus{SessionOpen, SessionConfirmed} {
+		t.Run(string(status), func(t *testing.T) {
+			state := SessionState{
+				ID:           "session",
+				GroupID:      "group",
+				CreatorID:    "creator",
+				Title:        "Meeting",
+				Status:       status,
+				Participants: []Participant{participant},
+			}
+			if status == SessionConfirmed {
+				r := confirmed
+				state.Confirmed = &r
+			}
+
+			session, err := ReconstituteSession(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if session.ID() != state.ID || session.GroupID() != state.GroupID ||
+				session.CreatorID() != state.CreatorID || session.Title() != state.Title ||
+				session.Status() != status || session.ParticipantCount() != 1 {
+				t.Fatal("reconstitution changed structural state")
+			}
+
+			if _, ok := session.FindParticipantByID("creator"); ok {
+				t.Fatal("reconstitution added creator availability")
+			}
+
+			state.Participants[0] = Participant{}
+			if state.Confirmed != nil {
+				*state.Confirmed = TimeRange{}
+			}
+			if len(session.Participants()) != 1 || session.Participants()[0].UserID() != "submitter" {
+				t.Fatal("input mutation changed session records")
+			}
+
+			if status == SessionConfirmed {
+				r, ok := session.ConfirmedTime()
+				if !ok || r != confirmed {
+					t.Fatal("historical confirmation was not retained independently of input")
+				}
+				requireErrorKind(t, session.SetTitle("Changed"), InvalidState)
+				requireErrorKind(t, session.Confirm(confirmed, start), InvalidState)
+			}
+		})
+	}
+}
+
+func TestReconstituteSessionRejectsInvalidStructure(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	confirmed, _ := NewTimeRange(start, start.Add(time.Hour))
+	participant, _ := NewParticipant("user", "UTC")
+
+	for _, tc := range []struct {
+		name   string
+		change func(*SessionState)
+	}{
+		{"missing ID", func(s *SessionState) { s.ID = "" }},
+		{"missing group", func(s *SessionState) { s.GroupID = "" }},
+		{"blank group", func(s *SessionState) { s.GroupID = " \t" }},
+		{"missing creator", func(s *SessionState) { s.CreatorID = "" }},
+		{"missing title", func(s *SessionState) { s.Title = "" }},
+		{"cancelled status", func(s *SessionState) { s.Status = "cancelled" }},
+		{"unknown status", func(s *SessionState) { s.Status = "unknown" }},
+		{"missing status", func(s *SessionState) { s.Status = "" }},
+		{"open with confirmed time", func(s *SessionState) { s.Confirmed = &confirmed }},
+		{"confirmed without time", func(s *SessionState) { s.Status = SessionConfirmed }},
+		{"confirmed with invalid time", func(s *SessionState) {
+			s.Status = SessionConfirmed
+			s.Confirmed = &TimeRange{}
+		}},
+		{"duplicate records", func(s *SessionState) { s.Participants = []Participant{participant, participant} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := SessionState{
+				ID:        "session",
+				GroupID:   "group",
+				CreatorID: "creator",
+				Title:     "Meeting",
+				Status:    SessionOpen,
+			}
+			tc.change(&state)
+			_, err := ReconstituteSession(state)
+			requireErrorKind(t, err, InvalidInput)
+		})
+	}
+}
+
+func TestReconstituteSessionWithoutAvailability(t *testing.T) {
+	for _, status := range []SessionStatus{SessionOpen, SessionConfirmed} {
+		state := SessionState{
+			ID:        "session",
+			GroupID:   "group",
+			CreatorID: "creator",
+			Title:     "Meeting",
+			Status:    status,
+		}
+		if status == SessionConfirmed {
+			start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+			r, _ := NewTimeRange(start, start.Add(time.Hour))
+			state.Confirmed = &r
+		}
+
+		session, err := ReconstituteSession(state)
+		if err != nil || session.GroupID() != "group" || session.ParticipantCount() != 0 {
+			t.Fatalf("restore without submissions: %v, %v", session, err)
+		}
+	}
+}
+
+func TestSessionStoresPastAvailability(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name   string
+		starts []time.Time
+	}{
+		{name: "entirely past", starts: []time.Time{now.Add(-2 * time.Hour)}},
+		{name: "ongoing", starts: []time.Time{now.Add(-30 * time.Minute)}},
+		{name: "future", starts: []time.Time{now.Add(time.Hour)}},
+		{name: "mixed past and future", starts: []time.Time{now.Add(2 * time.Hour), now.Add(-2 * time.Hour)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session, err := NewSession("session", "group", "Meeting", "creator")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			originalRange, _ := NewTimeRange(now.Add(4*time.Hour), now.Add(5*time.Hour))
+			original, _ := NewAvailability([]TimeRange{originalRange})
+			if err := session.SubmitAvailability("existing", "UTC", original); err != nil {
+				t.Fatal(err)
+			}
+
+			var ranges []TimeRange
+			for _, start := range tc.starts {
+				r, _ := NewTimeRange(start, start.Add(time.Hour))
+				ranges = append(ranges, r)
+			}
+			availability, _ := NewAvailability(ranges)
+
+			for _, userID := range []string{"new", "existing"} {
+				if err := session.SubmitAvailability(userID, "Asia/Seoul", availability); err != nil {
+					t.Fatal(err)
+				}
+				stored, ok := session.FindParticipantByID(userID)
+				got, submitted := stored.Availability()
+				if !ok || !submitted || stored.TimeZone() != "Asia/Seoul" || len(got.Ranges()) != len(availability.Ranges()) {
+					t.Fatal("complete submission was not stored")
+				}
+				for i, r := range got.Ranges() {
+					if r != availability.Ranges()[i] {
+						t.Fatal("submission changed selected instants")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSessionSchedulingExcludesStoredPastAvailability(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	session, err := NewSession("session", "group", "Meeting", "creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	past, _ := NewTimeRange(now.Add(-2*time.Hour), now.Add(-time.Hour))
+	ongoing, _ := NewTimeRange(now.Add(-30*time.Minute), now.Add(time.Hour))
+	availability, _ := NewAvailability([]TimeRange{past, ongoing})
+	if err := session.SubmitAvailability("user", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	common := session.CommonAvailability(now).Ranges()
+	if len(common) != 1 || !common[0].Start().Equal(now) || !common[0].End().Equal(ongoing.End()) {
+		t.Fatalf("common availability included past time: %v", common)
+	}
+
+	requireErrorKind(t, session.Confirm(past, now), InvalidInput)
+	requireErrorKind(t, session.Confirm(ongoing, now), InvalidInput)
+	if session.Status() != SessionOpen {
+		t.Fatal("invalid confirmation changed session state")
+	}
+	future, _ := NewTimeRange(now, ongoing.End())
+	if err := session.Confirm(future, now); err != nil {
+		t.Fatal(err)
+	}
+
+	stored, _ := session.FindParticipantByID("user")
+	got, _ := stored.Availability()
+	if len(got.Ranges()) != 2 || got.Ranges()[0] != past || got.Ranges()[1] != ongoing {
+		t.Fatal("scheduling removed past time from the stored submission")
 	}
 }

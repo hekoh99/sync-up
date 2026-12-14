@@ -10,6 +10,7 @@ import (
 
 type sessionModel struct {
 	ID             string `gorm:"primaryKey"`
+	GroupID        string
 	CreatorID      string
 	Title          string
 	Status         string
@@ -53,6 +54,7 @@ type participantRow struct {
 func sessionRecord(session *scheduling.Session) sessionModel {
 	row := sessionModel{
 		ID:        session.ID(),
+		GroupID:   session.GroupID(),
 		CreatorID: session.CreatorID(),
 		Title:     session.Title(),
 		Status:    string(session.Status()),
@@ -268,6 +270,7 @@ func reconstituteSession(row sessionModel, memberRows []participantModel, rangeR
 
 	return scheduling.ReconstituteSession(scheduling.SessionState{
 		ID:           row.ID,
+		GroupID:      row.GroupID,
 		CreatorID:    row.CreatorID,
 		Title:        row.Title,
 		Status:       scheduling.SessionStatus(row.Status),

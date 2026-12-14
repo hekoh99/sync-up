@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// Participant stores session-specific identity, display time zone and submission state.
-// Session membership, authorization and lifecycle rules are enforced by the session.
+// Participant stores session-specific availability data during the submission model transition.
+// Its presence does not represent Group membership or grant permissions.
 type Participant struct {
 	userID       string
 	timeZone     string
@@ -86,8 +86,8 @@ func (p *Participant) SubmitAvailability(availability Availability) error {
 	return nil
 }
 
-// AvailabilityFrom returns the submitted availability clipped to the given instant,
-// suitable for editing. The boolean distinguishes unsubmitted from submitted empty.
+// AvailabilityFrom returns availability clipped to the given instant for scheduling.
+// The boolean distinguishes unsubmitted from submitted empty.
 func (p Participant) AvailabilityFrom(now time.Time) (Availability, bool) {
 	if !p.submitted {
 		return Availability{}, false

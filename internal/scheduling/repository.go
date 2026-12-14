@@ -13,11 +13,11 @@ type SessionRepository interface {
 	// A missing ID returns NotFound; callers may not mutate stored state through it.
 	Get(ctx context.Context, id string) (*Session, error)
 
-	// FindByParticipant returns only sessions where userID is a current participant.
+	// FindByGroup returns all sessions in the group, including past confirmed meetings.
 	// Each session is an isolated, consistent snapshot. The collection must not
 	// contain nil sessions or duplicate session IDs. No ordering is guaranteed,
 	// and an empty result is not an error.
-	FindByParticipant(ctx context.Context, userID string) ([]*Session, error)
+	FindByGroup(ctx context.Context, groupID string) ([]*Session, error)
 
 	// Update applies change to an isolated copy of the current session
 	// and persists the result atomically.

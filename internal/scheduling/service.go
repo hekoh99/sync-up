@@ -3,11 +3,12 @@ package scheduling
 import (
 	"context"
 	"errors"
-	"reflect"
 	"sort"
 	"time"
 )
 
+// Service relies on adapters to authenticate requesters and establish current
+// Group membership. Availability methods take the requester's user ID.
 type Service struct {
 	repository SessionRepository
 	now        func() time.Time
@@ -19,7 +20,7 @@ func NewService(
 	now func() time.Time,
 	generateID func() string,
 ) (*Service, error) {
-	if repository == nil || isNilRepository(repository) || now == nil || generateID == nil {
+	if repository == nil || now == nil || generateID == nil {
 		return nil, newError(
 			InvalidInput,
 			"NewService",
@@ -34,22 +35,11 @@ func NewService(
 	}, nil
 }
 
-func isNilRepository(repository SessionRepository) bool {
-	value := reflect.ValueOf(repository)
-
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
 func (s *Service) CreateSession(
 	ctx context.Context,
-	creatorID, title, timeZone string,
+	groupID, creatorID, title string,
 ) (SessionCreationDTO, error) {
-	session, err := NewSession(s.generateID(), title, creatorID, timeZone)
+	session, err := NewSession(s.generateID(), groupID, title, creatorID)
 	if err != nil {
 		return SessionCreationDTO{}, err
 	}
@@ -63,40 +53,14 @@ func (s *Service) CreateSession(
 	}, nil
 }
 
-func (s *Service) JoinSession(ctx context.Context, sessionID, userID, timeZone string) error {
-	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
-		return session.Join(userID, timeZone)
-	})
-	if err != nil {
-		return serviceRepositoryError("Service.JoinSession", err)
-	}
-
-	return nil
-}
-
-func (s *Service) LeaveSession(ctx context.Context, sessionID, userID string) error {
-	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
-		return session.Leave(userID)
-	})
-	if err != nil {
-		return serviceRepositoryError("Service.LeaveSession", err)
-	}
-
-	return nil
-}
-
-func (s *Service) GetSession(ctx context.Context, sessionID, userID string) (SessionDetailsDTO, error) {
+func (s *Service) GetSession(ctx context.Context, sessionID, groupID string) (SessionDetailsDTO, error) {
 	session, err := s.repository.Get(ctx, sessionID)
 	if err != nil {
 		return SessionDetailsDTO{}, serviceRepositoryError("Service.GetSession", err)
 	}
 
-	if _, ok := session.FindParticipantByID(userID); !ok {
-		return SessionDetailsDTO{}, newError(
-			Forbidden,
-			"Service.GetSession",
-			"user is not a participant",
-		)
+	if err := requireGroup(session, groupID); err != nil {
+		return SessionDetailsDTO{}, err
 	}
 
 	participants := session.Participants()
@@ -104,10 +68,9 @@ func (s *Service) GetSession(ctx context.Context, sessionID, userID string) (Ses
 		return participants[i].UserID() < participants[j].UserID()
 	})
 
-	now := s.now()
-
 	details := SessionDetailsDTO{
 		SessionID:    session.ID(),
+		GroupID:      session.GroupID(),
 		Title:        session.Title(),
 		CreatorID:    session.CreatorID(),
 		Status:       string(session.Status()),
@@ -120,7 +83,7 @@ func (s *Service) GetSession(ctx context.Context, sessionID, userID string) (Ses
 	}
 
 	for _, participant := range participants {
-		availability, submitted := participant.AvailabilityFrom(now)
+		availability, submitted := participant.Availability()
 		participantDetails := ParticipantDetailsDTO{
 			UserID:       participant.UserID(),
 			TimeZone:     participant.TimeZone(),
@@ -133,79 +96,70 @@ func (s *Service) GetSession(ctx context.Context, sessionID, userID string) (Ses
 	return details, nil
 }
 
-func (s *Service) GetActiveSessions(ctx context.Context, userID string) (ActiveSessionsDTO, error) {
-	now := s.now()
-
-	sessions, err := s.repository.FindByParticipant(ctx, userID)
+// GetGroupSessions includes both current scheduling and confirmed meeting history.
+func (s *Service) GetGroupSessions(ctx context.Context, groupID string) (GroupSessionsDTO, error) {
+	sessions, err := s.repository.FindByGroup(ctx, groupID)
 	if err != nil {
-		return ActiveSessionsDTO{}, serviceRepositoryError("Service.GetActiveSessions", err)
+		return GroupSessionsDTO{}, serviceRepositoryError("Service.GetGroupSessions", err)
 	}
 
-	result := ActiveSessionsDTO{
-		Open:      make([]OpenSessionSummaryDTO, 0),
+	result := GroupSessionsDTO{
 		Confirmed: make([]ConfirmedSessionSummaryDTO, 0),
 	}
 
 	for _, session := range sessions {
-		participant, ok := session.FindParticipantByID(userID)
-		if !ok {
-			continue
+		if err := requireGroup(session, groupID); err != nil {
+			return GroupSessionsDTO{}, err
 		}
 
 		switch session.Status() {
 		case SessionOpen:
-			participantCount := session.ParticipantCount()
-			_, submitted := participant.Availability()
-
-			result.Open = append(result.Open, OpenSessionSummaryDTO{
-				SessionID:                 session.ID(),
-				Title:                     session.Title(),
-				ParticipantCount:          participantCount,
-				SubmittedParticipantCount: participantCount - len(session.UnsubmittedUserIDs()),
-				RequesterHasSubmitted:     submitted,
-			})
-		case SessionConfirmed:
-			confirmed, ok := session.ConfirmedTime()
-			if !ok {
-				return ActiveSessionsDTO{}, newError(
+			if result.Open != nil {
+				return GroupSessionsDTO{}, newError(
 					Internal,
-					"Service.GetActiveSessions",
-					"confirmed session has no confirmed time",
+					"Service.GetGroupSessions",
+					"group has multiple open sessions",
 				)
 			}
 
-			if !confirmed.End().After(now) {
-				continue
+			result.Open = &OpenSessionSummaryDTO{
+				SessionID: session.ID(),
+				Title:     session.Title(),
 			}
-
+		case SessionConfirmed:
+			confirmed, _ := session.ConfirmedTime()
 			result.Confirmed = append(result.Confirmed, ConfirmedSessionSummaryDTO{
-				SessionID:         session.ID(),
-				Title:             session.Title(),
-				ParticipantCount:  session.ParticipantCount(),
-				ConfirmedTime:     toTimeRangeDTO(confirmed),
-				RequesterTimeZone: participant.TimeZone(),
+				SessionID:     session.ID(),
+				Title:         session.Title(),
+				ConfirmedTime: toTimeRangeDTO(confirmed),
 			})
 		}
 	}
 
-	sort.Slice(result.Open, func(i, j int) bool {
-		left, right := result.Open[i], result.Open[j]
-
-		if left.RequesterHasSubmitted != right.RequesterHasSubmitted {
-			return !left.RequesterHasSubmitted
+	now := s.now()
+	priority := func(meeting TimeRangeDTO) int {
+		if !meeting.End.After(now) {
+			return 2
 		}
-
-		if left.Title != right.Title {
-			return left.Title < right.Title
+		if meeting.Start.After(now) {
+			return 1
 		}
-
-		return left.SessionID < right.SessionID
-	})
+		return 0
+	}
 
 	sort.Slice(result.Confirmed, func(i, j int) bool {
 		left, right := result.Confirmed[i], result.Confirmed[j]
+		leftPriority, rightPriority := priority(left.ConfirmedTime), priority(right.ConfirmedTime)
+
+		if leftPriority != rightPriority {
+			return leftPriority < rightPriority
+		}
 
 		if !left.ConfirmedTime.Start.Equal(right.ConfirmedTime.Start) {
+			if leftPriority == 2 {
+				return left.ConfirmedTime.Start.After(right.ConfirmedTime.Start)
+			}
+
 			return left.ConfirmedTime.Start.Before(right.ConfirmedTime.Start)
 		}
 
@@ -215,9 +169,13 @@ func (s *Service) GetActiveSessions(ctx context.Context, userID string) (ActiveS
 	return result, nil
 }
 
-func (s *Service) UpdateTitle(ctx context.Context, sessionID, userID, title string) error {
+func (s *Service) UpdateTitle(ctx context.Context, sessionID, groupID, title string) error {
 	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
-		return session.SetTitle(userID, title)
+		if err := requireGroup(session, groupID); err != nil {
+			return err
+		}
+
+		return session.SetTitle(title)
 	})
 	if err != nil {
 		return serviceRepositoryError("Service.UpdateTitle", err)
@@ -226,8 +184,12 @@ func (s *Service) UpdateTitle(ctx context.Context, sessionID, userID, title stri
 	return nil
 }
 
-func (s *Service) UpdateTimeZone(ctx context.Context, sessionID, userID, timeZone string) error {
+func (s *Service) UpdateTimeZone(ctx context.Context, sessionID, groupID, userID, timeZone string) error {
 	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		if err := requireGroup(session, groupID); err != nil {
+			return err
+		}
+
 		return session.SetTimeZone(userID, timeZone)
 	})
 	if err != nil {
@@ -237,29 +199,37 @@ func (s *Service) UpdateTimeZone(ctx context.Context, sessionID, userID, timeZon
 	return nil
 }
 
-func (s *Service) GetMyAvailability(ctx context.Context, sessionID, userID string) (ParticipantAvailabilityDTO, error) {
+func (s *Service) GetMyAvailability(ctx context.Context, sessionID, groupID, userID string) (ParticipantAvailabilityDTO, error) {
 	session, err := s.repository.Get(ctx, sessionID)
 	if err != nil {
 		return ParticipantAvailabilityDTO{}, serviceRepositoryError("Service.GetMyAvailability", err)
 	}
 
-	participant, ok := session.FindParticipantByID(userID)
-	if !ok {
-		return ParticipantAvailabilityDTO{}, newError(
-			Forbidden,
-			"Service.GetMyAvailability",
-			"user is not a participant",
-		)
+	if err := requireGroup(session, groupID); err != nil {
+		return ParticipantAvailabilityDTO{}, err
 	}
 
-	availability, submitted := participant.AvailabilityFrom(s.now())
+	participant, ok := session.FindParticipantByID(userID)
+	if !ok {
+		return toParticipantAvailabilityDTO(Availability{}, false), nil
+	}
+
+	availability, submitted := participant.Availability()
 
 	return toParticipantAvailabilityDTO(availability, submitted), nil
 }
 
-func (s *Service) SubmitAvailability(ctx context.Context, sessionID, userID string, availability Availability) error {
+func (s *Service) SubmitAvailability(
+	ctx context.Context,
+	sessionID, groupID, userID, timeZone string,
+	availability Availability,
+) error {
 	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
-		return session.SubmitAvailability(userID, availability)
+		if err := requireGroup(session, groupID); err != nil {
+			return err
+		}
+
+		return session.SubmitAvailability(userID, timeZone, availability)
 	})
 	if err != nil {
 		return serviceRepositoryError("Service.SubmitAvailability", err)
@@ -272,7 +242,7 @@ func (s *Service) SubmitAvailability(ctx context.Context, sessionID, userID stri
 // An explicit zero returns all common ranges.
 func (s *Service) GetCommonAvailability(
 	ctx context.Context,
-	sessionID, userID string,
+	sessionID, groupID string,
 	minimumDuration *time.Duration,
 ) (CommonAvailabilityDTO, error) {
 	session, err := s.repository.Get(ctx, sessionID)
@@ -280,12 +250,8 @@ func (s *Service) GetCommonAvailability(
 		return CommonAvailabilityDTO{}, serviceRepositoryError("Service.GetCommonAvailability", err)
 	}
 
-	if _, ok := session.FindParticipantByID(userID); !ok {
-		return CommonAvailabilityDTO{}, newError(
-			Forbidden,
-			"Service.GetCommonAvailability",
-			"user is not a participant",
-		)
+	if err := requireGroup(session, groupID); err != nil {
+		return CommonAvailabilityDTO{}, err
 	}
 
 	minimum := time.Hour
@@ -320,9 +286,13 @@ func (s *Service) GetCommonAvailability(
 	}, nil
 }
 
-func (s *Service) ConfirmSession(ctx context.Context, sessionID, userID string, selected TimeRange) error {
+func (s *Service) ConfirmSession(ctx context.Context, sessionID, groupID string, selected TimeRange) error {
 	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
-		return session.Confirm(userID, selected, s.now())
+		if err := requireGroup(session, groupID); err != nil {
+			return err
+		}
+
+		return session.Confirm(selected, s.now())
 	})
 	if err != nil {
 		return serviceRepositoryError("Service.ConfirmSession", err)
@@ -331,23 +301,10 @@ func (s *Service) ConfirmSession(ctx context.Context, sessionID, userID string, 
 	return nil
 }
 
-func (s *Service) RevokeConfirmation(ctx context.Context, sessionID, userID string) error {
-	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
-		return session.RevokeConfirmation(userID)
-	})
-	if err != nil {
-		return serviceRepositoryError("Service.RevokeConfirmation", err)
-	}
-
-	return nil
-}
-
-func (s *Service) CancelSession(ctx context.Context, sessionID, userID string) error {
-	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
-		return session.Cancel(userID)
-	})
-	if err != nil {
-		return serviceRepositoryError("Service.CancelSession", err)
+// Adapters must establish current membership before supplying a Group ID.
+func requireGroup(session *Session, groupID string) error {
+	if session.GroupID() != groupID {
+		return newError(Forbidden, "Service.requireGroup", "session belongs to another group")
 	}
 
 	return nil

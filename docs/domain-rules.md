@@ -1,174 +1,167 @@
 # SyncUp Domain Rules
 
+[Function specification](function-specification-doc.md) is the source of truth for business behavior. This document describes the target domain model; existing code may still require changes to implement it.
+
 ## User Scenario
 
-1. User A creates a scheduling session.
-2. Users B and C join the session.
-3. Each participant opens a calendar in their local time zone and freely selects their available time ranges.
-4. The system calculates the common availability among participants who have submitted their availability.
-5. A participant selects a time range from the common availability and confirms the meeting.
-
-## Core Policies
-
-- A scheduling session does not have a predefined candidate date range.
-- Users may freely select time ranges from the current time onward.
-- Time ranges are managed in UTC and converted to the user's local time zone for display.
-- Future time slots are not pre-generated or stored indefinitely.
-- Only explicitly registered time ranges are managed and stored.
+1. A current member creates a scheduling Session in their Group chat.
+2. Other current Group members can immediately view and interact with the Session without joining it.
+3. Members submit nonempty Availability in their own local time zones.
+4. The system calculates common Availability using all existing submissions.
+5. Any current Group member selects a current or future common time range and confirms the Session, even if they have not submitted Availability.
+6. The Group can immediately create another Open Session. The Confirmed Session remains readable and may be deleted.
 
 ## Core Domain Concepts
 
-- **Session:** Represents and manages a single scheduling session.
-- **Participant:** Represents a participant's identity and time zone information within a session.
-- **Availability:** Represents a collection of time ranges during which a participant is available.
-- **TimeRange:** Represents a time interval with a start and an end.
-- **Overlap:** Calculates common availability among multiple participants.
+- **Group:** A chat room identified by its Group ID. Membership is managed by the messaging platform; SyncUp stores no separate membership roster.
+- **Session:** A scheduling aggregate belonging to exactly one Group.
+- **Availability submission:** A user's identity, time zone, and nonempty collection of available time ranges within a Session.
+- **TimeRange:** A half-open interval with a start strictly before its end.
+- **Common Availability:** The intersection of all existing Availability submissions within a Session.
+
+There is no independent Session membership or join/leave operation. A submission record represents Availability, not permission to access the Session.
+
+## Group and Permissions
+
+- A Group may contain multiple Sessions, with at most one Open Session at any time.
+- There is no limit on Confirmed Sessions.
+- All current Group members have equal permissions, regardless of submission status.
+- Any current Group member may create and view Sessions, view individual and common Availability, change an Open Session's title, confirm an Open Session, and delete an Open or Confirmed Session.
+- Users may submit, replace, or withdraw only their own Availability.
+- The creator has no special privileges.
+- Access to another Group's Sessions is prohibited.
+- Joining a Group immediately grants access to its Sessions; leaving the Group removes that access.
+- Adapters establish current Group membership, and the Application layer enforces Group-scoped access. The domain does not maintain a membership roster.
 
 ## Session
 
 ### Attributes
 
-- ID
+- Unique Session ID
+- Group ID
 - Creator ID
 - Title
-- Participants
 - Status
-- Confirmed TimeRange (when the meeting is confirmed)
+- Availability submissions
+- Confirmed TimeRange, when applicable
 
-### Rules
+### Lifecycle
 
-- Each Session represents a single scheduling session.
-- A user cannot join the same Session more than once concurrently.
-- No predefined candidate date range restricts the time ranges that participants may register.
-- The time range selected for confirmation must be fully contained within the common availability of participants who have submitted their Availability.
+| Status | Permitted behavior |
+|---|---|
+| Open | Submit, replace, or withdraw Availability; change the title; confirm; delete. |
+| Confirmed | Read or delete. Title, Availability, and confirmed time range are immutable. |
 
-## Participant
-
-### Attributes
-
-- User ID
-- Time Zone
-- Availability
-- Submission Status
-
-### Rules
-
-- Time zones must be represented using identifiers from the IANA Time Zone Database.
-- A participant who has not submitted their Availability must be distinguished from a participant who has explicitly submitted an empty Availability.
-- Changing a participant's time zone does not alter the actual instants represented by previously registered time ranges.
+- Every new Session is Open.
+- Creation is rejected if the Group already has an Open Session, including during concurrent creation requests.
+- Creation requires no creator time zone and creates no Availability submission.
+- Open → Confirmed is the only status transition. Confirmation is irreversible.
+- Confirmation or deletion of the Open Session immediately allows another Open Session to be created.
+- Both Open and Confirmed Sessions can be permanently deleted along with their submissions, regardless of scheduled dates.
+- Deletion is irreversible; there is no Cancelled state.
+- Sessions never expire or get deleted automatically, even when no submissions remain or the confirmed time has passed.
 
 ## TimeRange
 
-- A TimeRange consists of a start instant and an end instant.
-- Time ranges are represented as half-open intervals: `[start, end)`.
-- Internal time values are normalized to UTC.
-- The end instant must be strictly later than the start instant.
-- The intersection between two TimeRanges can be calculated.
-- Two time ranges that share only a boundary do not overlap.
-- The duration of a TimeRange can be calculated.
-- TimeRange itself does not impose restrictions on whether an interval is in the past or the future.
-
-## Availability
-
-- Availability consists of a collection of TimeRanges.
-- Time ranges are sorted by their start instants.
-- Duplicate time ranges are removed.
-- Overlapping time ranges are merged.
-- Adjacent time ranges are merged.
-- An empty collection of time ranges is valid.
+- A TimeRange consists of a start instant and an end instant, with `start < end`.
+- Intervals are half-open: `[start, end)`.
+- Storage and calculations use UTC.
+- Ranges that share only a boundary do not overlap.
+- TimeRange supports intersection and duration calculation.
+- TimeRange itself does not restrict whether an interval is past or future.
+- There is no predefined scheduling date range or domain-specific time slot size.
+- UI selection methods, local-time interpretation, and daylight saving time ambiguity handling belong to adapters.
 
 ## Availability Submission
 
-- Past time ranges cannot be newly registered.
-- Local time inputs must be converted to their corresponding actual instants before registration.
-- Nonexistent and ambiguous local times caused by Daylight Saving Time (DST) transitions must be handled correctly.
-- Time ranges that have become past since their registration are excluded when querying common availability.
+- Each submission contains User ID, a valid IANA time zone identifier, and one or more TimeRanges.
+- A user may have at most one submission per Session.
+- The first submission creates the record. Subsequent submissions replace the entire record's submitted Availability and associated time zone.
+- Empty submissions are invalid. To return to an unsubmitted state, remove the submission.
+- Duplicate, overlapping, and adjacent ranges are normalized into sorted, non-overlapping ranges.
+- Submission, replacement, and removal are permitted only while the Session is Open.
+- Submissions and replacements may contain past, ongoing, and future ranges. Store the complete normalized collection without time-based rejection or clipping.
+- Stored ranges are not automatically deleted when they become past ranges. Past portions are excluded from common Availability calculations and confirmation eligibility.
+- A submission containing only past ranges still exists and contributes to the intersection, even though it has no current or future Availability.
+- Empty query or intersection results are valid; they are distinct from an invalid empty submission.
+- Availability is stored as selected UTC instants rather than an indefinitely generated collection of future slots.
 
-## Overlap
+## Availability Removal
 
-- Overlap calculates the intersection of multiple participants' Availability.
-- The result is returned as a normalized collection of TimeRanges.
-- If no common availability exists, an empty collection is returned.
-- When querying common availability, any portion of a time range before the current instant is excluded.
-- The application layer may filter results by a minimum duration.
-- The minimum duration is a query parameter rather than a fixed attribute of a Session.
-- The default minimum duration for application queries is one hour.
+Voluntary withdrawal and automatic removal on Group departure share a domain operation that removes the entire submission, including its time zone and ranges. Their authorization paths differ in the Application layer.
 
-### Overlap and Confirmation
+### Voluntary Withdrawal
 
-- Common availability is calculated using only current participants who have submitted their Availability.
-- Common availability may be queried and a meeting may be confirmed even when some participants have not submitted their Availability.
-- The presence of participants who have not submitted their Availability must be clearly indicated both when displaying common availability and when confirming a meeting.
-- The presence of unsubmitted participants must not prevent confirmation.
-- The time range selected for confirmation must be fully contained within the common availability of participants who have submitted their Availability.
-- An unsubmitted Availability and an explicitly submitted empty Availability are treated as distinct states.
-- Participants who have submitted an empty Availability are included in the overlap calculation.
+- A current Group member may withdraw their own submission from an Open Session.
+- The user becomes unsubmitted and retains all Group-based permissions.
+- The user may submit again while the Session remains Open.
 
-## Additional Domain Rules
+### Group Departure
 
-### Session Lifecycle
+- Processing a trusted Group departure event removes the departing user's submission from that Group's Open Session.
+- Confirmed Sessions and their submissions remain unchanged.
+- If no applicable Open Session or submission exists, processing makes no changes.
+- A stale departure event must not remove a submission made after the user rejoined the Group.
+- Rejoining never restores previously removed Availability.
+- Platform-specific event detection, duplication, ordering, and recovery belong to adapters; their mechanisms are deferred until adapter implementation.
 
-A Session has three possible states.
+### Shared Rules
 
-| Status | Description |
-|---|---|
-| Open | Scheduling is in progress. |
-| Confirmed | A meeting time has been confirmed. |
-| Cancelled | The scheduling session has been cancelled. |
+- Removing a nonexistent submission from an Open Session is a no-op.
+- Removal is not permitted for a Confirmed Session.
+- Removed submissions no longer contribute to common Availability.
+- Removing the last submission does not delete the Session or change its status.
 
-The following state transitions are permitted:
+## Time Zone
 
-- Open → Confirmed: Confirm the meeting.
-- Confirmed → Open: Revoke the confirmation.
-- Open → Cancelled: Cancel the session.
-- Confirmed → Cancelled: Cancel the session.
+- A time zone belongs to a user's Availability submission within a Session, not to a Group membership or global user profile.
+- Users may use different time zones in different Sessions.
+- Time zones must be valid IANA identifiers.
+- Adapters use time zones to interpret local input and present local output.
+- Changing a submission's time zone while Open does not change the UTC instants of retained ranges.
+- Removing a submission removes its time zone as well.
+- A member without a submission has no stored time zone for that Session.
 
-Rules:
+## Common Availability
 
-- Every Session is initially created in the Open state.
-- Session details, participant membership, and Availability may only be modified while the Session is in the Open state.
-- A confirmation must be revoked before any modifications can be made to a Confirmed Session.
-- Revoking a confirmation returns the Session to the Open state and clears the confirmed TimeRange. Participants, their Availability, and all other session data remain unchanged.
-- Cancelled is a terminal state. A cancelled Session cannot be reactivated.
-- Sessions do not expire automatically.
-- The status of a Session does not change automatically when the confirmed meeting time passes.
+- Intersect all existing submissions, including submissions with no remaining current or future time.
+- Exclude users without submissions and users whose submissions have been removed.
+- No submissions means no common Availability. Disjoint submissions also produce no common Availability.
+- Return normalized ranges and exclude portions before the current instant.
+- The Application layer applies an optional minimum duration filter: one hour by default, zero to disable, and negative values invalid.
+- A range exactly equal to the requested duration is included.
+- The filter affects query results only and imposes no minimum confirmation duration.
+- SyncUp does not keep a Group roster from which to enumerate all members who have not submitted.
 
-### Participation
+## Confirmation
 
-- The creator of a Session automatically joins the Session as a participant.
-- A user cannot have multiple concurrent memberships within the same Session.
-- Participants may freely leave a Session.
-- If all participants leave a Session, the Session remains Open with no participants. No additional action or automatic state transition is triggered.
-- Joining and leaving a Session are permitted only while the Session is in the Open state.
-- The creator may leave the Session under the same conditions as any other participant.
-- When a participant leaves a Session, their registered Availability is removed.
-- If a former participant rejoins the Session, they must submit their Availability again.
-- When some participants have not submitted their Availability, common availability is calculated using only those who have submitted it. The presence of unsubmitted participants must be clearly indicated.
+- Any current Group member may confirm an Open Session, including a member without a submission.
+- Confirmation requires no creator approval, other members' approval, or submissions from every member.
+- The selected TimeRange must be valid and entirely contained in current or future common Availability.
+- Confirmation is rejected if no common Availability exists.
+- Validation must use the latest persisted submissions and the current instant for the successful update.
+- Success atomically stores the selected range and changes the status to Confirmed.
+- Confirmation cannot be revoked, and a Confirmed Session cannot be reopened or edited.
 
-### Permissions
+## Queries
 
-- All participants have equal permissions.
-- The creator of a Session is not granted any special privileges or administrative authority.
-- Any current participant may confirm a meeting, revoke a confirmation, or cancel the Session.
-- Participants may only register or modify their own Availability.
-- A participant who leaves a Session loses all permissions associated with their membership in that Session.
-- Every operation must satisfy both the permission rules and the Session state rules.
+- Group Session queries return every existing Session in the Group: the Open Session, if any, and upcoming, ongoing, and past Confirmed Sessions.
+- Results exclude deleted Sessions and are independent of the requester's submission status.
+- An absent Open Session is a valid result.
+- Session details expose submissions and the confirmed range to any current Group member.
+- A member may query their own submission; absence is valid.
+- Individual and common Availability are readable by current Group members, including for Confirmed Sessions.
+- Individual Availability queries and Session details return complete stored submissions, including past ranges. Display filtering belongs to adapters and requires no Application-layer clock access.
+- Common Availability queries exclude past portions without changing stored submissions or the confirmed range.
 
-### Time Selection
+## Consistency and Boundaries
 
-- Time slot duration and input methods are determined entirely by the user interface.
-- The domain does not depend on any specific time slot duration or input mechanism.
-- User-selected times are converted into TimeRanges for domain-level processing.
-- TimeSlot is not defined as an independent domain model.
-- Availability updates follow a full replacement strategy rather than an incremental update strategy.
-    - When a participant opens the Availability editing interface, their existing selections are loaded.
-    - The participant may freely add or remove selections before submitting the complete updated collection of time ranges.
-    - Upon submission, the existing Availability is entirely replaced by the newly submitted Availability.
-    - Only valid portions of existing Availability from the current instant onward are provided to the editing interface.
-    - Replacement submissions must contain only time ranges from the current instant onward.
+- Persistence must enforce Group-level Open Session uniqueness, atomic changes, and outcomes equivalent to valid sequential execution.
+- Confirmation and Availability changes must respect the latest persisted Session state.
+- Concurrent submissions by the same user follow last-successful-write-wins; they must not overwrite other users' submissions or unrelated changes.
+- Failed operations must leave no partially persisted changes.
+- Operations on an existing Session remain bound to its unique ID, even when the Group's current Open Session changes. Requests targeting a deleted Session must not affect a replacement Session.
+- Domain and Application code remain independent of messaging platforms and persistence technologies.
+- Conversation state, display names, formatting, and local-time presentation belong to adapters.
 
-## Future Extensions
-
-- An optional permission restriction that allows only the Session creator to confirm meetings, revoke confirmations, and cancel the Session.
-- Policies governing creator departure and the transfer of administrative authority when restricted permissions are introduced.
-- A user-configurable minimum duration filter for common availability queries.
+See [Application Service Specification](service-layer-rules.md) for orchestration, repository requirements, and validation coverage.

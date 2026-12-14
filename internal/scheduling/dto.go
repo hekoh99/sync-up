@@ -14,6 +14,7 @@ type SessionCreationDTO struct {
 
 type SessionDetailsDTO struct {
 	SessionID     string
+	GroupID       string
 	Title         string
 	CreatorID     string
 	Status        string
@@ -39,25 +40,20 @@ type CommonAvailabilityDTO struct {
 	UnsubmittedUserIDs        []string
 }
 
-type ActiveSessionsDTO struct {
-	Open      []OpenSessionSummaryDTO
+type GroupSessionsDTO struct {
+	Open      *OpenSessionSummaryDTO
 	Confirmed []ConfirmedSessionSummaryDTO
 }
 
 type OpenSessionSummaryDTO struct {
-	SessionID                 string
-	Title                     string
-	ParticipantCount          int
-	SubmittedParticipantCount int
-	RequesterHasSubmitted     bool
+	SessionID string
+	Title     string
 }
 
 type ConfirmedSessionSummaryDTO struct {
-	SessionID         string
-	Title             string
-	ParticipantCount  int
-	ConfirmedTime     TimeRangeDTO
-	RequesterTimeZone string
+	SessionID     string
+	Title         string
+	ConfirmedTime TimeRangeDTO
 }
 
 func toTimeRangeDTO(r TimeRange) TimeRangeDTO {

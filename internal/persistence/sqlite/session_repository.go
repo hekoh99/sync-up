@@ -192,13 +192,15 @@ func (r *Repository) Get(ctx context.Context, id string) (*scheduling.Session, e
 	return session, nil
 }
 
-func (r *Repository) FindByParticipant(ctx context.Context, userID string) ([]*scheduling.Session, error) {
+func (r *Repository) FindByGroup(ctx context.Context, groupID string) ([]*scheduling.Session, error) {
 	sessions := make([]*scheduling.Session, 0)
 
 	err := r.readORM.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var ids []string
 
-		if err := tx.Model(&participantModel{}).Where("user_id = ?", userID).Pluck("session_id", &ids).Error; err != nil {
+		if err := tx.Model(&sessionModel{}).
+			Where("group_id = ?", groupID).
+			Pluck("id", &ids).Error; err != nil {
 			return err
 		}
 
@@ -208,7 +210,7 @@ func (r *Repository) FindByParticipant(ctx context.Context, userID string) ([]*s
 		return err
 	})
 	if err != nil {
-		return nil, repoError(scheduling.Internal, "sqlite.FindByParticipant", "read sessions", err)
+		return nil, repoError(scheduling.Internal, "sqlite.FindByGroup", "read sessions", err)
 	}
 
 	return sessions, nil
@@ -225,12 +227,14 @@ func (r *Repository) Update(ctx context.Context, id string, change func(*schedul
 			return readError("sqlite.Update", err)
 		}
 
+		groupID := session.GroupID()
+
 		if err := change(session); err != nil {
 			return err
 		}
 
-		if session.ID() != id {
-			return repoError(scheduling.InvalidInput, "sqlite.Update", "session ID cannot change", nil)
+		if session.ID() != id || session.GroupID() != groupID {
+			return repoError(scheduling.InvalidInput, "sqlite.Update", "session ID and group ID cannot change", nil)
 		}
 
 		if err := validateTimestamps(session); err != nil {

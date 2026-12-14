@@ -11,12 +11,13 @@ type SessionStatus string
 const (
 	SessionOpen      SessionStatus = "open"
 	SessionConfirmed SessionStatus = "confirmed"
-	SessionCancelled SessionStatus = "cancelled"
 )
 
-// Session owns membership, submission permissions, and the meeting lifecycle.
+// Session owns scheduling data and the meeting lifecycle within a chat group.
+// Group membership and authorization are established outside the domain.
 type Session struct {
 	id           string
+	groupID      string
 	creatorID    string
 	title        string
 	status       SessionStatus
@@ -24,33 +25,32 @@ type Session struct {
 	confirmed    TimeRange
 }
 
-func NewSession(id, title, creatorID, timeZone string) (*Session, error) {
-	if strings.TrimSpace(id) == "" || strings.TrimSpace(title) == "" {
+func NewSession(id, groupID, title, creatorID string) (*Session, error) {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(groupID) == "" ||
+		strings.TrimSpace(title) == "" || strings.TrimSpace(creatorID) == "" {
 		return nil, newError(
 			InvalidInput,
 			"NewSession",
-			"session ID and title must not be empty",
+			"session ID, group ID, title, and creator ID are required",
 		)
 	}
 
-	creator, err := NewParticipant(creatorID, timeZone)
-	if err != nil {
-		return nil, err
-	}
-
 	return &Session{
-		id:        id,
-		creatorID: creatorID,
-		title:     title,
-		status:    SessionOpen,
-		participants: map[string]Participant{
-			creatorID: creator,
-		},
+		id:           id,
+		groupID:      groupID,
+		creatorID:    creatorID,
+		title:        title,
+		status:       SessionOpen,
+		participants: make(map[string]Participant),
 	}, nil
 }
 
 func (s *Session) ID() string {
 	return s.id
+}
+
+func (s *Session) GroupID() string {
+	return s.groupID
 }
 
 func (s *Session) CreatorID() string {
@@ -75,7 +75,8 @@ func (s *Session) FindParticipantByID(userID string) (Participant, bool) {
 	return participant, ok
 }
 
-// 현 참여자를 반환
+// Participants returns the existing availability records, not a Group membership roster.
+// Participant remains the availability data holder until the submission model is refactored.
 func (s *Session) Participants() []Participant {
 	participants := make([]Participant, 0, len(s.participants))
 
@@ -90,69 +91,20 @@ func (s *Session) ParticipantCount() int {
 	return len(s.participants)
 }
 
-func (s *Session) requireParticipant(userID string) error {
-	if _, ok := s.participants[userID]; !ok {
-		return newError(
-			Forbidden,
-			"Session.requireParticipant",
-			"user is not a participant",
-		)
-	}
-
-	return nil
-}
-
-func (s *Session) requireOpenParticipant(userID string) error {
+func (s *Session) requireOpen() error {
 	if s.status != SessionOpen {
 		return newError(
 			InvalidState,
-			"Session.requireOpenParticipant",
+			"Session.requireOpen",
 			"session is not open",
 		)
 	}
 
-	return s.requireParticipant(userID)
-}
-
-func (s *Session) Join(userID, timeZone string) error {
-	if s.status != SessionOpen {
-		return newError(
-			InvalidState,
-			"Session.Join",
-			"session is not open",
-		)
-	}
-
-	if _, ok := s.participants[userID]; ok {
-		return newError(
-			Conflict,
-			"Session.Join",
-			"user is already a participant",
-		)
-	}
-
-	participant, err := NewParticipant(userID, timeZone)
-	if err != nil {
-		return err
-	}
-
-	s.participants[userID] = participant
-
 	return nil
 }
 
-func (s *Session) Leave(userID string) error {
-	if err := s.requireOpenParticipant(userID); err != nil {
-		return err
-	}
-
-	delete(s.participants, userID)
-
-	return nil
-}
-
-func (s *Session) SetTitle(actorID, title string) error {
-	if err := s.requireOpenParticipant(actorID); err != nil {
+func (s *Session) SetTitle(title string) error {
+	if err := s.requireOpen(); err != nil {
 		return err
 	}
 
@@ -170,11 +122,15 @@ func (s *Session) SetTitle(actorID, title string) error {
 }
 
 func (s *Session) SetTimeZone(userID, zone string) error {
-	if err := s.requireOpenParticipant(userID); err != nil {
+	if err := s.requireOpen(); err != nil {
 		return err
 	}
 
-	participant := s.participants[userID]
+	participant, ok := s.participants[userID]
+	if !ok {
+		return newError(NotFound, "Session.SetTimeZone", "availability record does not exist")
+	}
+
 	if err := participant.SetTimeZone(zone); err != nil {
 		return err
 	}
@@ -184,12 +140,16 @@ func (s *Session) SetTimeZone(userID, zone string) error {
 	return nil
 }
 
-func (s *Session) SubmitAvailability(userID string, availability Availability) error {
-	if err := s.requireOpenParticipant(userID); err != nil {
+func (s *Session) SubmitAvailability(userID, timeZone string, availability Availability) error {
+	if err := s.requireOpen(); err != nil {
 		return err
 	}
 
-	participant := s.participants[userID]
+	participant, err := NewParticipant(userID, timeZone)
+	if err != nil {
+		return err
+	}
+
 	if err := participant.SubmitAvailability(availability); err != nil {
 		return err
 	}
@@ -199,7 +159,7 @@ func (s *Session) SubmitAvailability(userID string, availability Availability) e
 	return nil
 }
 
-// 가능한 시간대를 제출한 세션 참여자들에 한해 공통 시간 범위 반환
+// CommonAvailability intersects submitted availability records from the given instant.
 func (s *Session) CommonAvailability(now time.Time) Availability {
 	var common Availability
 	hasSubmission := false
@@ -227,6 +187,7 @@ func (s *Session) CommonAvailability(now time.Time) Availability {
 	return common
 }
 
+// UnsubmittedUserIDs describes retained availability records, not Group membership.
 func (s *Session) UnsubmittedUserIDs() []string {
 	var ids []string
 
@@ -241,8 +202,8 @@ func (s *Session) UnsubmittedUserIDs() []string {
 	return ids
 }
 
-func (s *Session) Confirm(actorID string, selected TimeRange, now time.Time) error {
-	if err := s.requireOpenParticipant(actorID); err != nil {
+func (s *Session) Confirm(selected TimeRange, now time.Time) error {
+	if err := s.requireOpen(); err != nil {
 		return err
 	}
 
@@ -270,47 +231,10 @@ func (s *Session) Confirm(actorID string, selected TimeRange, now time.Time) err
 	return nil
 }
 
-func (s *Session) RevokeConfirmation(actorID string) error {
-	if err := s.requireParticipant(actorID); err != nil {
-		return err
-	}
-
-	if s.status != SessionConfirmed {
-		return newError(
-			InvalidState,
-			"Session.RevokeConfirmation",
-			"session is not confirmed",
-		)
-	}
-
-	s.confirmed = TimeRange{}
-	s.status = SessionOpen
-
-	return nil
-}
-
-func (s *Session) Cancel(actorID string) error {
-	if err := s.requireParticipant(actorID); err != nil {
-		return err
-	}
-
-	if s.status != SessionOpen && s.status != SessionConfirmed {
-		return newError(
-			InvalidState,
-			"Session.Cancel",
-			"session is already cancelled",
-		)
-	}
-
-	s.confirmed = TimeRange{}
-	s.status = SessionCancelled
-
-	return nil
-}
-
 // SessionState describes an existing session independently of storage.
 type SessionState struct {
 	ID           string
+	GroupID      string
 	CreatorID    string
 	Title        string
 	Status       SessionStatus
@@ -320,16 +244,17 @@ type SessionState struct {
 
 // ReconstituteSession restores structural state without executing transitions.
 func ReconstituteSession(state SessionState) (*Session, error) {
-	if strings.TrimSpace(state.ID) == "" || strings.TrimSpace(state.CreatorID) == "" {
+	if strings.TrimSpace(state.ID) == "" || strings.TrimSpace(state.GroupID) == "" ||
+		strings.TrimSpace(state.Title) == "" || strings.TrimSpace(state.CreatorID) == "" {
 		return nil, newError(
 			InvalidInput,
 			"ReconstituteSession",
-			"session ID and creator ID are required",
+			"session ID, group ID, title, and creator ID are required",
 		)
 	}
 
 	switch state.Status {
-	case SessionOpen, SessionCancelled:
+	case SessionOpen:
 		if state.Confirmed != nil {
 			return nil, newError(
 				InvalidInput,
@@ -373,6 +298,7 @@ func ReconstituteSession(state SessionState) (*Session, error) {
 
 	session := &Session{
 		id:           state.ID,
+		groupID:      state.GroupID,
 		creatorID:    state.CreatorID,
 		title:        state.Title,
 		status:       state.Status,

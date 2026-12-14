@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -96,5 +97,111 @@ func TestMigrationRollbackAndCompatibility(t *testing.T) {
 
 	if err := applyMigrations(db, nil); err == nil {
 		t.Fatal("unknown applied migration accepted")
+	}
+}
+
+func TestNativeTimestampMigration(t *testing.T) {
+	steps, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		start     string
+		end       string
+		wantError bool
+	}{
+		{
+			name:  "supported timestamps",
+			start: "1000000002026-01-01T00:00:00.000000000Z",
+			end:   "1000000002026-01-01T01:00:00.123456789Z",
+		},
+		{
+			name:      "unsupported year",
+			start:     "1000000010000-01-01T00:00:00.000000000Z",
+			end:       "1000000010000-01-01T01:00:00.000000000Z",
+			wantError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("sqlite3", "file:"+filepath.Join(t.TempDir(), "legacy.sqlite")+"?_foreign_keys=on&_txlock=immediate")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			if err := applyMigrations(db, steps[:1]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)", "session", "creator", "Meeting", "confirmed", tc.start, tc.end); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO participants VALUES (?, ?, ?, ?)", "session", "user", "UTC", true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO availability_ranges VALUES (?, ?, ?, ?)", "session", "user", tc.start, tc.end); err != nil {
+				t.Fatal(err)
+			}
+
+			err = applyMigrations(db, steps[:2])
+			if tc.wantError {
+				if err == nil {
+					t.Fatal("unsupported timestamp was migrated")
+				}
+				var stored string
+				if err := db.QueryRow("SELECT start FROM availability_ranges").Scan(&stored); err != nil || stored != tc.start {
+					t.Fatalf("failed migration changed availability: %s, %v", stored, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var confirmedEnd, availabilityEnd time.Time
+			if err := db.QueryRow("SELECT confirmed_end FROM sessions").Scan(&confirmedEnd); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.QueryRow("SELECT end FROM availability_ranges").Scan(&availabilityEnd); err != nil {
+				t.Fatal(err)
+			}
+			want := time.Date(2026, 1, 1, 1, 0, 0, 123456789, time.UTC)
+			if !confirmedEnd.Equal(want) || !availabilityEnd.Equal(want) {
+				t.Fatalf("timestamp migration lost precision: %v, %v", confirmedEnd, availabilityEnd)
+			}
+		})
+	}
+}
+
+func TestGroupMigrationRequiresExplicitLegacyIdentity(t *testing.T) {
+	steps, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(t.TempDir(), "legacy.sqlite")+"?_foreign_keys=on&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := applyMigrations(db, steps[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO sessions (id, creator_id, title, status) VALUES ('legacy', 'creator', 'Meeting', 'open')"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := applyMigrations(db, steps); err == nil {
+		t.Fatal("legacy session received an invented Group ID")
+	}
+
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("failed group migration changed versions: %d, %v", count, err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM sessions WHERE id = 'legacy'").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("failed group migration removed legacy session: %d, %v", count, err)
 	}
 }

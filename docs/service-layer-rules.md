@@ -1,61 +1,36 @@
 # SyncUp — Application Service Specification
 
-## 1. Purpose
+[Function specification](function-specification-doc.md) is the source of truth for business behavior. This document defines the corresponding target application and persistence contracts. Existing code may still expose interfaces from the earlier model and must be adapted to these requirements.
 
-The application service coordinates scheduling use cases by retrieving domain objects, invoking domain operations, persisting state changes, and constructing results for callers.
+## 1. Purpose and Organization
 
-The application service must remain independent of chatbot platforms, transport protocols, database technologies, and presentation details.
+The Application layer coordinates scheduling use cases by retrieving domain objects, enforcing Group-scoped access, invoking domain operations, persisting changes, and returning results. It remains independent of messaging platforms, transport protocols, databases, and presentation details.
 
-Its primary responsibility is use case orchestration, not the implementation of domain business rules.
+Domain and Application code reside in `internal/scheduling`, separated by responsibility. The application service uses exposed domain operations and read-only accessors rather than accessing mutable internals, even though both layers share a Go package.
 
-## 2. Package Organization
-
-The domain and application layers reside in the same `internal/scheduling` package. They are logically separated by their responsibilities rather than by Go package boundaries.
-
-```text
-internal/scheduling/
-├── time_range.go
-├── availability.go
-├── participant.go
-├── session.go
-├── service.go
-├── repository.go
-├── dto.go
-├── errors.go
-└── service_test.go
-```
-
-- `service.go`: application service and use case orchestration.
-- `repository.go`: repository interfaces required by the application service.
-- `dto.go`: application-level response DTOs.
+- `service.go`: use case orchestration.
+- `repository.go`: persistence interfaces derived from application requirements.
+- `dto.go`: application response DTOs.
 - `errors.go`: shared error types and classifications.
-- `service_test.go`: application-level tests.
+- Domain files: Session, Availability submissions, time ranges, and their business rules.
+- Tests: domain invariants and application behavior, with separate repository contract coverage.
 
-The domain model must not depend on application services, repositories, or application DTOs.
+The earlier Participant model must not imply a Session membership roster. Submission records represent a user's Availability and time zone; members without submissions remain authorized through their Group membership.
 
-Although both layers share the same package, the application service must interact with domain objects through their exposed operations rather than directly accessing or modifying their internal state.
-
-## 3. Responsibilities
+## 2. Responsibilities and Dependencies
 
 The application service is responsible for:
 
-- Retrieving and persisting sessions through repository interfaces.
-- Invoking appropriate domain operations.
-- Coordinating complete application use cases.
-- Enforcing application-level read-access policies.
-- Obtaining the current instant when required.
-- Generating identifiers for newly created sessions.
-- Applying application-level query conditions and defaults.
-- Constructing response DTOs.
-- Handling repository failures and concurrent modifications.
+- Coordinating complete use cases through repository and domain operations.
+- Enforcing access within the authenticated Group context.
+- Distinguishing a member's voluntary withdrawal from a trusted Group departure event.
+- Generating unique Session identifiers and obtaining the current instant when needed.
+- Applying query defaults and constructing DTOs from consistent snapshots.
+- Handling persistence failures and concurrent modifications.
 
-Business rules already enforced by the domain model must not be duplicated in the application service.
+Business rules belong in the domain. Atomicity, consistency, and Group-level Open Session uniqueness must be enforced by persistence.
 
-## 4. Dependencies
-
-External dependencies must be supplied through constructor injection.
-
-The service is expected to have the following structure:
+Dependencies must be supplied and validated through constructor injection. The service may retain this conceptual structure:
 
 ```go
 type Service struct {
@@ -65,572 +40,254 @@ type Service struct {
 }
 ```
 
-Required dependencies must be validated during service construction.
+The time provider is injected as `func() time.Time`; a separate Clock interface is unnecessary. Obtain one instant for related time-dependent work within an execution attempt, and obtain a new instant when retrying against newer state.
 
-### 4.1 Session Repository
+The identifier generator is injected as `func() string`, without depending on a particular identifier library or format. Tests may inject deterministic functions. Identifier collisions must never overwrite an existing Session.
 
-The repository provides the persistence and retrieval operations required by application use cases.
+### Repository Contract
 
-The repository interface must be defined according to application requirements rather than the capabilities of a particular database technology.
+The persistence abstraction must support:
 
-Its contract must support:
+- Creating a Session without replacing an existing ID and without allowing a second Open Session in its Group.
+- Retrieving a Session by unique ID as an isolated, consistent snapshot.
+- Retrieving every existing Session belonging to a Group, including past Confirmed Sessions.
+- Retrieving the Group's Open Session, with absence represented as a valid result.
+- Atomically updating a Session against its latest authoritative state.
+- Permanently deleting a specific Session and its associated submissions atomically.
+- Preserving isolation so caller-owned values or failed mutations cannot alter persisted state.
+- Coordinating Group-level creation, confirmation, and deletion under concurrency.
 
-- Creating new sessions without overwriting existing sessions.
-- Retrieving sessions by identifier.
-- Persisting session state changes.
-- Retrieving sessions associated with a current participant for active session queries.
-- Maintaining consistency during concurrent operations.
-- Preventing lost updates and unintended state changes.
-- Preventing failed operations from modifying authoritative persisted state.
+Finding Sessions by submission identity or former Session participation cannot replace Group-scoped retrieval. A member may access every Session in their Group without having submitted Availability.
 
-The exact repository interface must be derived from the application use cases.
+Exact interface signatures and concurrency mechanisms remain implementation decisions. The Application layer must not depend on database-specific transactions, schemas, queries, or locking primitives. Every persistence implementation, including an in-memory repository, must satisfy the same guarantees.
 
-The application service must not depend on database-specific transactions, queries, schemas, or locking primitives.
+## 3. Identity and Access Control
 
-### 4.2 Current Time Provider
+### Authenticated Group Context
 
-```go
-now func() time.Time
-```
+External adapters establish the requesting user's identity and current Group membership. SyncUp does not maintain its own Group membership roster.
 
-The current time provider supplies the current instant for time-dependent use cases.
+User-facing use cases receive a trusted user and Group context. Operations on an existing Session also receive its unique ID. The Application layer verifies that the retrieved Session belongs to the authorized Group before returning information or applying a change.
 
-The application service must obtain the current instant and pass it explicitly to relevant domain operations.
+An arbitrary caller-supplied Group ID or user ID is not evidence of membership or identity. Adapters must prevent impersonation and access using stale membership context.
 
-When multiple time-dependent operations are performed against the same session state within a single execution attempt, they must use the same instant.
+### Equal Permissions
 
-If an operation is retried against a newer session state, the current instant must be obtained again.
+All current Group members may:
 
-Production code may inject `time.Now`, while tests may inject a function returning a fixed instant.
+- Create a Session and view all existing Group Sessions.
+- Retrieve Session details, individual Availability, and common Availability.
+- Submit, replace, or withdraw their own Availability while Open.
+- Change an Open Session's title or confirm it.
+- Delete an Open or Confirmed Session.
 
-A dedicated Clock interface is not required.
+Submission status does not affect these permissions. The creator has no special privileges. A newly joined Group member immediately receives access; a departed member loses access, including to Confirmed Sessions whose submissions remain stored.
 
-### 4.3 Identifier Generator
+There are no Session-level join or leave use cases, and no confirmation revocation or cancellation use cases.
 
-```go
-generateID func() string
-```
+### Trusted Departure Events
 
-The identifier generator supplies identifiers for newly created sessions.
+A trusted Group departure event has a separate application entry point from voluntary withdrawal. It can identify the departing user without requiring that departed user to remain authorized as a current Group member.
 
-The application service must not depend on a specific identifier format or generation library, such as UUID or ULID.
+Only the trusted event path may remove another user's submission for this purpose. It must not allow user-facing callers to withdraw someone else's Availability.
 
-The repository must prevent duplicate identifiers from overwriting existing sessions.
+Adapters interpret membership events and handle delivery, duplication, ordering, and rejoin concerns. A stale departure event must not remove a submission made after rejoining. The adapter/application contract must preserve this guarantee; specific platform detection and recovery mechanisms are deferred until adapter implementation.
 
-Tests may inject a function returning predictable identifiers.
+## 4. Inputs and Outputs
 
-A dedicated IDGenerator interface is not required.
+Application methods may accept primitive values and domain value objects such as `TimeRange` and `Availability`. Stateful entities must not substitute for retrieving current authoritative state.
 
-## 5. Service Input and Output
+Submission input includes a valid IANA time zone. Session creation does not require a time zone. Local-time interpretation, including ambiguous or nonexistent times during daylight saving transitions, belongs to adapters before values enter application use cases.
 
-### 5.1 Input Types
+Structured results use application DTOs rather than exposing domain aggregates. DTOs must be independent of transport and display formats and must not expose mutable references to stored state.
 
-Application service methods may accept primitive values and domain value objects directly.
+Conceptual DTOs include:
 
-Acceptable domain inputs include:
+- Session creation result: unique Session ID and any required Group context.
+- Session details: Session ID, Group ID, creator ID, title, status, submissions, and confirmed range when present.
+- Group Session summaries: the Open Session, if any, and all Confirmed Sessions, including historical ones.
+- Individual Availability: submission presence, its time zone when present, and the complete stored ranges, including past ranges.
+- Common Availability: submission count or equivalent presence information, whether unfiltered current common Availability exists, and duration-filtered ranges.
 
-- `TimeRange`
-- `Availability`
+No DTO may require a complete Group roster, total membership count, or enumeration of all unsubmitted users. The service can identify existing submitters and determine whether the requester has submitted, but it does not maintain membership records for users without submissions.
 
-External adapters may construct these value objects using their domain constructors before invoking application services.
+A member without a submission has no stored Session time zone. Any presentation fallback is an adapter concern.
 
-Domain value objects remain responsible for enforcing their own invariants.
+Exact DTO fields and method signatures remain design decisions. State-changing use cases may return only an error when no additional result is needed.
 
-Separate input DTOs are not required unless a concrete use case introduces a need for them.
+## 5. Use Cases
 
-Stateful domain entities and aggregates, such as `Participant` and `Session`, must not be accepted as substitutes for retrieving the current authoritative state.
+The names below describe target use cases, not a claim that their current Go interfaces already match the specification. Every user-facing use case requires the authenticated context described above.
 
-The application service must retrieve the relevant session through its repository.
+### 5.1 CreateSession
 
-### 5.2 Output Types
+**Input:** Group context, creator user ID, and title.
 
-Application service methods must return application-level DTOs when returning structured scheduling information.
+1. Generate a unique Session ID.
+2. Construct a new Open Session bound to that Group and creator.
+3. Persist it with atomic Group-level Open Session uniqueness enforcement.
+4. Return a creation DTO.
 
-Domain entities and aggregates must not be exposed directly to external adapters.
+No creator time zone or Availability is created. Reject creation if the Group already has an Open Session. A preflight query alone cannot enforce uniqueness under concurrency.
 
-DTOs must:
+There is no limit on Confirmed Sessions. Confirmation or deletion of the existing Open Session allows immediate creation of another.
 
-- Contain only information required by the corresponding use case.
-- Remain independent of chatbot platforms and presentation formats.
-- Represent the result of a particular operation or query.
-- Avoid exposing mutable references to internal domain state.
-- Allow the domain model to evolve without unnecessarily affecting external adapters.
+### 5.2 GetSession
 
-Separate DTOs may be defined for:
+**Input:** Group context, requester ID, and Session ID.
 
-- Session creation results.
-- Session details.
-- Participant availability.
-- Common availability.
-- Active session summaries.
+1. Retrieve a consistent Session snapshot by ID.
+2. Verify Group-scoped access.
+3. Return details, including submissions and the confirmed range when present.
 
-State-changing operations that do not require additional response data may return only an error.
+All current Group members can view individual submissions through these details or an equivalent dedicated query. Read access applies to both Open and Confirmed Sessions, regardless of submission status or scheduled dates.
 
-Exact DTO structures and field definitions will be determined during application service design.
+### 5.3 GetGroupSessions
 
-## 6. Access Control
+**Input:** Group context and requester ID.
 
-### 6.1 Read Access
+Return all existing Sessions belonging to the Group:
 
-Only current participants of a session may retrieve its information.
+- Its current Open Session, if any.
+- Upcoming Confirmed Sessions.
+- Ongoing Confirmed Sessions.
+- Past Confirmed Sessions, including meetings ending at or before the current instant.
 
-All current participants have equal read access, regardless of whether they have submitted their availability.
+Exclude deleted Sessions and other Groups' Sessions. Do not filter by requester submission, Session age, or confirmed end time. An empty result is valid.
 
-Participants may retrieve:
+`GroupSessionsDTO.Open` is an optional single object: `nil` when no Open Session exists. Confirmed Sessions remain a collection. Multiple Open Sessions in the same Group are an internal consistency error; the query must fail without returning a partial result. Query formatting must not omit historical Sessions or mutate stored status.
 
-- Session details.
-- Participant identities and time zones.
-- Individual participant availability.
-- Participant submission statuses.
-- Common availability.
-- Unsubmitted participant information.
-- Confirmed meeting information.
+Order Confirmed Sessions using one current instant for the query: ongoing meetings first, upcoming meetings by ascending start time, then past meetings by descending start time. Ongoing meetings use ascending start time. A meeting starting exactly now is ongoing; a meeting ending exactly now is past. Break equal-start ties within each category by Session ID in ascending order.
 
-Non-participants must not be permitted to retrieve session information.
+This replaces the earlier participant-based active-session query policy.
 
-The creator has no special read privileges and loses read access upon leaving the session.
+### 5.4 GetOpenSession
 
-Read access is not restricted solely because a session is confirmed or cancelled.
+**Input:** Group context and requester ID.
 
-### 6.2 Modification Access
+Return the Group's Open Session, if one exists. Absence is valid and must not be treated as a missing required resource. Apply the same Group authorization as other queries.
 
-Modification permissions and session lifecycle restrictions are enforced by the domain model.
+Looking up the current Open Session for display does not authorize later mutations to follow a moving Group-level pointer. Once a user operation targets a Session, it remains bound to that Session ID.
 
-The application service must invoke the appropriate domain operation rather than duplicate these rules.
+### 5.5 UpdateTitle
 
-### 6.3 Joining a Session
+**Input:** Group context, requester ID, Session ID, and new title.
 
-Joining a session is an exception to the existing membership requirement.
+Retrieve the authoritative Session, verify its Group, invoke the domain title operation, and persist atomically. Any current Group member may update an Open Session's title; a Confirmed Session's title is immutable.
 
-A non-participant may submit a join request without first retrieving session details.
+### 5.6 GetMyAvailability
 
-The domain model determines whether the join operation is permitted.
+**Input:** Group context, requester ID, and Session ID.
 
-This exception must not grant general read access to non-participants.
+1. Retrieve a consistent Session snapshot and verify Group access.
+2. Find the requester's submission, if any.
+3. Return submission presence, its time zone when present, and the complete stored ranges, including past portions.
 
-### 6.4 Caller Identity
+Distinguish no submission from an existing submission whose ranges are entirely past. The latter remains submitted and returns all stored ranges. This query and individual submissions in Session details require no current instant or time-based filtering. Display filtering belongs to adapters. Queries do not modify stored data and remain available for Confirmed Sessions.
 
-External adapters are responsible for authenticating users and establishing their identities.
+### 5.7 SubmitAvailability
 
-The application service receives the authenticated user's identifier and applies session-specific authorization rules.
+**Input:** Group context, requester ID, Session ID, valid IANA time zone, and nonempty Availability.
 
-A caller must not be allowed to impersonate another participant by supplying an arbitrary user identifier.
+Retrieve authoritative state, verify Group access, invoke the domain submission operation, and persist atomically. The Session must be Open.
 
-## 7. Use Cases
+Accept past, ongoing, and future ranges in both initial and replacement submissions. Submission does not depend on the current instant, including during retries. Retain the complete normalized collection without time-based rejection or clipping.
 
-### 7.1 CreateSession
+The first submission creates the user's record. Later submissions replace the complete submission, including its supplied time zone and ranges. Normalize duplicate, overlapping, and adjacent ranges. Reject empty submissions; use withdrawal to remove the record.
 
-Creates a new scheduling session.
+Retain stored ranges without automatic time-based pruning. Past portions are excluded from common Availability calculations and confirmation eligibility rather than deleted from stored submissions. There is no predefined scheduling date range.
 
-**Input**
+The operation may modify only the requester's submission. Concurrent submissions by that user follow last-successful-write-wins, without overwriting other users' submissions or unrelated Session changes.
 
-- Creator user ID
-- Session title
-- Creator's time zone
+### 5.8 UpdateTimeZone
 
-**Processing**
+If a separate time zone update use case is exposed, it operates on the requester's existing Availability submission in an Open Session.
 
-1. Generate a new session identifier.
-2. Create a session using the domain constructor.
-3. Persist the newly created session.
-4. Return the creation result as a DTO.
+**Input:** Group context, requester ID, Session ID, and valid IANA time zone.
 
-The creator is automatically registered as a participant by the domain model.
+Verify access and current Session state, update through the domain, and persist atomically. Retain the UTC instants of previously selected ranges. The operation must not create a time-zone-only submission for an unsubmitted user or change a Confirmed Session.
 
-Creating a session must not overwrite an existing session.
+The time zone may instead be supplied through complete submission replacement; exact interfaces remain deferred.
 
-### 7.2 GetSession
+### 5.9 WithdrawAvailability
 
-Retrieves detailed session information.
+**Input:** Group context, requester ID, and Session ID.
 
-**Input**
+Verify access, invoke the domain removal operation for the requester's own submission, and persist atomically against the latest Session state.
 
-- Session ID
-- Requesting user ID
+- The Session must be Open.
+- Remove the entire record, including its time zone and ranges.
+- A nonexistent submission is a no-op.
+- The requester becomes unsubmitted and retains Group-based permissions.
+- Removing the last submission does not delete or close the Session.
+- Reject withdrawal from a Confirmed Session.
 
-**Processing**
+### 5.10 ProcessGroupDeparture
 
-1. Retrieve the session.
-2. Verify that the requester is a current participant.
-3. Construct and return a session details DTO.
+**Input:** Trusted departure context identifying the Group and departed user, with sufficient event context to uphold stale-event protection.
 
-The result includes relevant session information, such as:
+1. Accept only the trusted event path and apply adapter-provided event validity guarantees.
+2. Locate the applicable Open Session in that Group, if any.
+3. Bind the removal to that Session's unique ID and validate its authoritative state.
+4. Invoke the same domain removal operation used for voluntary withdrawal and persist atomically.
 
-- Session ID
-- Title
-- Creator ID
-- Session status
-- Participant information
-- Participant submission statuses
-- Confirmed time range, when applicable
+If no applicable Open Session or submission exists, make no changes. Confirmed Sessions are unaffected. If confirmation wins a race, departure processing must preserve the now-Confirmed Session's submissions.
 
-Individual participant availability must be accessible to all current participants, either through this use case or through a dedicated query.
+Do not redirect an in-flight removal to a replacement Session if the original Session is deleted or confirmed. Do not remove a submission made after the user rejoined because an old departure event arrived late. Rejoining does not restore a submission already removed.
 
-Non-participants must not receive session details.
+The domain does not depend on event source or messaging platform; authorization and event interpretation remain outside it.
 
-### 7.3 GetActiveSessions
+### 5.11 GetCommonAvailability
 
-Retrieves sessions that currently require the requesting user's attention or management.
+**Input:** Group context, requester ID, Session ID, and optional minimum duration.
 
-This use case includes both ongoing scheduling activities and confirmed meetings that have not yet ended.
-
-It is not a general-purpose session history query.
-
-**Input**
-
-- Requesting user ID
-
-**Processing**
-
-1. Obtain the current instant.
-2. Retrieve relevant sessions in which the requester is currently a participant.
-3. Apply the active session inclusion rules.
-4. Separate open sessions from confirmed sessions.
-5. Apply the relevant ordering policies.
-6. Return active session summary DTOs.
-
-**Inclusion Rules**
-
-| Session Status | Inclusion Condition |
-|---|---|
-| Open | The requester is a current participant. |
-| Confirmed | The requester is a current participant and the confirmed end instant is strictly after the current instant. |
-| Cancelled | Never included. |
-
-Sessions in which the requester is no longer a participant must not appear in the result.
-
-Open sessions must not be excluded based on their age or the availability of their participants.
-
-Open sessions have no confirmed meeting time and are not subject to automatic expiration.
-
-Confirmed meetings that have already started but have not yet ended must remain included.
-
-Confirmed meetings whose end instant is equal to or earlier than the current instant must be excluded.
-
-These query conditions must not modify the underlying session status.
-
-**Result Organization**
-
-Open and confirmed sessions should be returned as separate collections.
-
-The expected conceptual result structure is:
-
-```go
-type ActiveSessionsDTO struct {
-    Open      []OpenSessionSummaryDTO
-    Confirmed []ConfirmedSessionSummaryDTO
-}
-```
-
-Open session summaries should provide information relevant to ongoing scheduling, such as:
-
-- Session ID
-- Title
-- Participant count
-- Submitted participant count
-- Requesting participant's submission status
-
-Confirmed session summaries should provide information relevant to confirmed meetings, such as:
-
-- Session ID
-- Title
-- Participant count
-- Confirmed time range
-- Requesting participant's display time zone
-
-Exact summary fields will be determined during DTO design.
-
-**Ordering Policy**
-
-Confirmed sessions must be ordered by confirmed start instant in ascending order.
-
-The ordering policy for open sessions remains to be determined. Prioritizing sessions in which the requester has not submitted availability may be considered.
-
-**Scope**
-
-A general-purpose `ListSessions` use case and a separate `GetUpcomingMeetings` use case are not required.
-
-Historical session listing is outside the current scope.
-
-### 7.4 JoinSession
-
-Registers a user as a participant of an existing session.
-
-**Input**
-
-- Session ID
-- User ID
-- Participant's time zone
-
-**Processing**
-
-1. Retrieve the session.
-2. Invoke `Session.Join()`.
-3. Persist the updated session.
-
-Duplicate membership and session lifecycle restrictions are enforced by the domain model.
-
-A newly registered participant begins with an unsubmitted availability state.
-
-A returning participant must not recover availability removed during a previous departure.
-
-### 7.5 LeaveSession
-
-Removes a participant from a session.
-
-**Input**
-
-- Session ID
-- User ID
-
-**Processing**
-
-1. Retrieve the session.
-2. Invoke `Session.Leave()`.
-3. Persist the updated session.
-
-The domain model removes the departing participant's availability.
-
-The session must not be automatically cancelled or deleted when its last participant leaves.
-
-The departing participant loses read access to the session.
-
-### 7.6 UpdateTitle
-
-Changes the title of a session.
-
-**Input**
-
-- Session ID
-- Requesting user ID
-- New title
-
-**Processing**
-
-1. Retrieve the session.
-2. Invoke `Session.SetTitle()`.
-3. Persist the updated session.
-
-Title validation, modification permissions, and lifecycle restrictions are enforced by the domain model.
-
-### 7.7 UpdateTimeZone
-
-Changes a participant's display time zone.
-
-**Input**
-
-- Session ID
-- User ID
-- New time zone
-
-**Processing**
-
-1. Retrieve the session.
-2. Invoke `Session.SetTimeZone()`.
-3. Persist the updated session.
-
-Changing a participant's time zone must not change previously registered availability instants.
-
-### 7.8 GetMyAvailability
-
-Retrieves the requesting participant's current and future availability.
-
-**Input**
-
-- Session ID
-- User ID
-
-**Processing**
-
-1. Retrieve the session.
-2. Verify that the requester is a current participant.
+1. Retrieve a consistent Session snapshot and verify Group access.
+2. Resolve and validate the minimum duration.
 3. Obtain the current instant.
-4. Invoke `Participant.AvailabilityFrom()`.
-5. Return an availability DTO containing the resulting ranges and submission status.
+4. Invoke the domain intersection calculation using all existing submissions, excluding past portions.
+5. Apply the duration filter and construct the result from the same snapshot.
 
-The result must distinguish between:
+Duration policy:
 
-- Availability that has not been submitted.
-- Submitted availability with no remaining available time.
-- Submitted availability containing current or future ranges.
+- Omitted: one hour.
+- Explicit zero: disable filtering.
+- Negative: invalid.
+- Equal to a result range's duration: include the range.
 
-Past portions of availability must be excluded from the returned ranges.
+Distinguish no submissions, no current common Availability, common Availability entirely removed by the duration filter, and matching ranges. No submission means no common Availability. Existing submissions with entirely past ranges remain part of the intersection.
 
-The query must not modify stored availability.
+Users without submissions and users whose submissions were removed are excluded. No Group roster or list of all unsubmitted members is required. The service must not implement a separate overlap algorithm.
 
-### 7.9 SubmitAvailability
+The filter is query-only and imposes no minimum confirmation duration.
 
-Replaces a participant's registered availability.
+### 5.12 ConfirmSession
 
-**Input**
+**Input:** Group context, requester ID, Session ID, and selected valid TimeRange.
 
-- Session ID
-- User ID
-- Valid `Availability` value object
+1. Retrieve the latest authoritative Session state and verify Group access.
+2. Obtain the current instant for the successful execution attempt.
+3. Invoke domain confirmation, validating the selected range against current or future common Availability.
+4. Persist the selected range and Confirmed status atomically.
 
-**Processing**
+Any current Group member may confirm without submitting Availability or obtaining approval from the creator or other members. Not every Group member needs to submit.
 
-1. Retrieve the session.
-2. Invoke `Session.SubmitAvailability()`.
-3. Persist the updated session.
+The Session must be Open, common Availability must exist, and the selected range must be entirely contained in it. Do not trust a previously returned query result or apply the query minimum duration as a confirmation restriction.
 
-Submission replaces the participant's entire availability collection rather than applying incremental changes.
+Success permanently freezes the title, Availability, and confirmed range, and permits a new Open Session in the Group immediately. There is no reopening operation.
 
-Empty availability submissions are permitted and must remain distinguishable from an unsubmitted state.
+### 5.13 DeleteSession
 
-Past time ranges must not cause submission rejection.
+**Input:** Group context, requester ID, and Session ID.
 
-Submitted availability must be stored without time-based clipping. Past portions are excluded when availability is queried or used for common availability calculations.
+Any current Group member may permanently delete an Open or Confirmed Session in their Group, regardless of scheduled dates or their submission status.
 
-This use case does not require access to the current time.
+Verify Group access against the authoritative Session and atomically delete it with its associated submissions. Failed deletion must not leave partial data removal. Deletion is irreversible and creates no Cancelled state.
 
-Submitting availability must not modify another participant's availability or unrelated session information.
+Deleting an Open Session frees the Group to create a new one. A request targeting the deleted ID must never affect a subsequently created Session.
 
-Concurrent submissions must follow the policies defined in the Concurrency and Consistency section.
+## 6. Error Handling
 
-### 7.10 GetCommonAvailability
-
-Retrieves common availability among participants who have submitted their availability.
-
-**Input**
-
-- Session ID
-- Requesting user ID
-- Optional minimum duration
-
-**Processing**
-
-1. Retrieve the session.
-2. Verify that the requester is a current participant.
-3. Resolve and validate the minimum duration condition.
-4. Obtain the current instant.
-5. Invoke `Session.CommonAvailability()`.
-6. Apply the minimum duration filter.
-7. Retrieve unsubmitted participant IDs using `Session.UnsubmittedUserIDs()`.
-8. Construct and return a common availability DTO.
-
-All returned information must be derived from the same consistent session state.
-
-**Minimum Duration Policy**
-
-- The default minimum duration is one hour.
-- An explicitly provided zero duration disables duration filtering.
-- Negative durations are invalid.
-- Ranges whose duration equals the minimum duration must be included.
-
-The input representation must distinguish an omitted minimum duration from an explicitly provided zero duration.
-
-Minimum duration is an application-level query condition. It is not a persistent session property or a domain-level confirmation restriction.
-
-**Result Semantics**
-
-The result must allow callers to distinguish between:
-
-- No participant has submitted availability.
-- Participants have submitted availability, but no common availability exists.
-- Common availability exists, but no range satisfies the minimum duration condition.
-- Common availability satisfying the requested condition exists.
-
-Unsubmitted participants are excluded from common availability calculations but must be identified in the query result.
-
-Submitted-empty availability must remain part of the calculation.
-
-The application service must not implement its own overlap calculation algorithm.
-
-### 7.11 ConfirmSession
-
-Confirms a selected meeting time.
-
-**Input**
-
-- Session ID
-- Requesting user ID
-- Selected `TimeRange` value object
-
-**Processing**
-
-1. Retrieve the latest authoritative session state.
-2. Obtain the current instant.
-3. Invoke `Session.Confirm()`.
-4. Persist the confirmed session.
-
-The selected range must be fully contained within the current or future common availability of submitted participants.
-
-This validation is performed by the domain model.
-
-Minimum duration query filtering must not restrict confirmation.
-
-**Unsubmitted Participants**
-
-The presence of unsubmitted participants must not prevent confirmation.
-
-External adapters must inform users about missing submissions before users choose to confirm a meeting when the preceding query identifies unsubmitted participants.
-
-The application service provides the necessary information through its query results.
-
-Missing submissions must not become a mandatory confirmation restriction.
-
-**State Consistency**
-
-Membership and availability may change between a common availability query and the subsequent confirmation request.
-
-Confirmation must not rely solely on previously returned query results.
-
-The selected range and all applicable domain rules must be evaluated against the authoritative session state used for the successful update.
-
-The exact user notification policy for changes to unsubmitted participants between the initial warning and final confirmation remains to be determined.
-
-### 7.12 RevokeConfirmation
-
-Reopens a confirmed session.
-
-**Input**
-
-- Session ID
-- Requesting user ID
-
-**Processing**
-
-1. Retrieve the session.
-2. Invoke `Session.RevokeConfirmation()`.
-3. Persist the updated session.
-
-Revoking confirmation clears the confirmed meeting time and returns the session to the open state.
-
-Previously submitted participant availability must remain unchanged.
-
-The session becomes eligible for inclusion in active session queries as an open session.
-
-### 7.13 CancelSession
-
-Cancels a session.
-
-**Input**
-
-- Session ID
-- Requesting user ID
-
-**Processing**
-
-1. Retrieve the session.
-2. Invoke `Session.Cancel()`.
-3. Persist the updated session.
-
-Cancellation is a session state transition, not a deletion operation.
-
-The cancelled state is terminal.
-
-Cancelled sessions must no longer appear in active session queries.
-
-## 8. Error Handling
-
-### 8.1 Shared Custom Error Type
-
-The scheduling package must define a shared custom error type used consistently by the domain and application layers.
-
-Errors should provide sufficient information for programmatic handling and debugging without introducing unnecessary classification complexity.
-
-The initial error structure is expected to contain:
+Domain and Application code share a custom error type in the scheduling package:
 
 ```go
 type Error struct {
@@ -641,369 +298,150 @@ type Error struct {
 }
 ```
 
-- `Kind`: programmatically identifiable error classification.
-- `Op`: operation in which the error occurred.
-- `Message`: descriptive information about the failure.
-- `Cause`: underlying error, when applicable.
-
-The error type must implement Go's `error` interface and support standard error unwrapping.
-
-Callers should be able to inspect error classifications using `errors.As()`.
-
-Underlying errors must remain accessible through standard Go error inspection mechanisms, including `errors.Is()` where applicable.
-
-Error classification must not depend on matching error message strings.
-
-### 8.2 Error Classifications
-
-The initial classifications are:
+It must implement `error` and standard unwrapping. Callers inspect classifications using `errors.As()` and underlying causes using standard Go mechanisms, including `errors.Is()` where applicable. Do not classify errors by matching message strings.
 
 | Kind | Description |
 |---|---|
-| `InvalidInput` | Invalid input or domain value |
-| `NotFound` | Requested resource does not exist |
-| `Forbidden` | Caller is not authorized to perform the operation |
-| `InvalidState` | Operation is not permitted in the current domain state |
-| `Conflict` | Concurrent modification or conflicting operation that cannot be safely resolved |
-| `Internal` | Unexpected internal or infrastructure failure |
+| `InvalidInput` | Invalid input or domain value, including empty submissions or invalid time zones. |
+| `NotFound` | A required resource does not exist. |
+| `Forbidden` | The caller lacks authorization, including Group-scoped access. |
+| `InvalidState` | An operation is prohibited by the current Session state. |
+| `Conflict` | A conflicting operation or concurrent modification cannot be safely resolved, including an existing Open Session preventing creation. |
+| `Internal` | Unexpected internal or infrastructure failure. |
 
-Additional classifications should be introduced only when callers need to handle a failure differently.
+Introduce additional classifications only for distinct caller handling needs, not for every validation rule. Preserve meaningful domain classifications and underlying causes when wrapping errors.
 
-A separate error code must not be introduced for every individual validation rule.
+Failed domain operations must not be persisted; failed persistence must not be reported as success or leave partial changes. An absent Open Session, absent own submission, and removal of a nonexistent submission from an Open Session are valid results rather than required-resource errors.
 
-Descriptive messages and underlying causes should provide detailed debugging information without unnecessarily expanding the classification system.
+Errors remain independent of HTTP or chatbot codes. Adapters translate them into safe user-facing messages without exposing infrastructure details or protected Session information. Externally presented errors must not allow unauthorized callers to distinguish inaccessible Sessions from nonexistent ones.
 
-### 8.3 Error Propagation
+## 7. Concurrency and Consistency
 
-- Domain errors must retain their meaningful classifications when propagated through the application service.
-- Repository errors must be appropriately classified.
-- Underlying error information must be preserved when wrapping errors.
-- Failed domain operations must not be persisted.
-- Failed persistence operations must not be reported as successful use cases.
-- Failed updates must not leave partially modified authoritative state.
+All persistence implementations must guarantee:
 
-### 8.4 External Error Presentation
+- At most one Open Session per Group, including concurrent creation requests.
+- Atomic Session changes and deletion, with no partial changes after failure.
+- Outcomes equivalent to valid sequential execution for concurrent changes to the same Session.
+- Confirmation against the latest persisted Availability.
+- No submission, replacement, removal, or title change after confirmation.
+- No unintended lost changes or mutation through returned snapshots and DTOs.
+- Operations remain bound to their original Session ID after Group-level Open Session changes.
 
-Domain and application errors must remain independent of transport-specific concepts, such as HTTP status codes or chatbot response codes.
+Compatible operations, such as different users submitting Availability or one submitting while another updates the title, should succeed when valid in sequence. Internal storage contention should be resolved transparently when safe.
+
+Examples requiring authoritative revalidation:
+
+- Concurrent creation in one Group cannot produce two Open Sessions.
+- Two confirmations cannot both transition the same Open Session.
+- If confirmation occurs before a submission or withdrawal, the latter fails because the Session is no longer Open.
+- If a submission or removal occurs first, confirmation validates against the resulting submissions.
+- If deletion occurs first, a pending update must not recreate the Session or mutate a replacement Session.
+- A departure removal racing with confirmation cannot alter the Confirmed result.
+- A delayed departure event cannot remove a post-rejoin submission.
 
-External adapters are responsible for translating error classifications into appropriate user-facing responses.
+For concurrent submissions by the same user, the last successfully persisted submission wins. Persistence order determines the result, not request arrival or editing-screen age. Each successful write must satisfy the then-current domain rules and preserve unrelated state.
 
-Internal error messages and underlying infrastructure errors must not be exposed directly to users.
+Retries, if used, must be bounded, revalidate authorization and domain rules against current state, and obtain a fresh instant for time-dependent validation. Retry callbacks must not create external side effects or retain mutable authoritative references. If safe resolution is impossible, return an appropriate error.
 
-Error presentation must not disclose protected session information to unauthorized callers.
+Serialized updates, database transactions, pessimistic locking, or optimistic locking with retries may implement these guarantees. Their selection must not change observable business behavior.
 
-Unauthorized read requests must not reveal protected session details or allow callers to distinguish existing inaccessible sessions from nonexistent sessions through externally presented errors.
+## 8. Required Domain and Persistence Alignment
 
-## 9. Concurrency and Consistency
+Implementation work must replace superseded behavior rather than preserve incompatible interfaces:
 
-### 9.1 General Principles
+- Add Group identity to Sessions and enforce one Open Session per Group in persistence.
+- Replace Session membership operations with submission records and Group-scoped authorization.
+- Remove automatic creator participation and creator time zone requirements.
+- Require nonempty submissions with per-submission IANA time zones.
+- Provide one domain operation for complete Availability removal through both authorized application paths.
+- Replace reversible confirmation and cancellation with permanent confirmation and permanent deletion.
+- Replace participant-based active-session retrieval with Group-wide and current Open Session queries.
+- Remove roster-based requirements to enumerate unsubmitted users.
+- Update persistence mappings and migrations as needed to represent the revised model and deletion semantics.
 
-Multiple users may perform operations against the same session concurrently.
+Expose read-only accessors for Group identity, submissions, and confirmed time as needed for DTO construction. Returned collections must not expose mutable internal state. Do not require a `Participants()` roster accessor to authorize or enumerate Group membership.
 
-The application service and repository must ensure that:
+Keep UTC normalization, half-open interval semantics, range normalization, shared error handling, domain encapsulation, and infrastructure independence. Update affected tests to reflect the revised rules rather than retaining old lifecycle or submitted-empty expectations.
 
-- Successful changes are not unintentionally lost.
-- Independent and compatible operations can all succeed.
-- Domain invariants remain valid after concurrent operations.
-- Authorization and lifecycle restrictions are evaluated against the authoritative state used for the update.
-- Failed operations do not partially modify persisted state.
-- Read operations return internally consistent results.
+## 9. Testing Requirements
 
-Storage-level contention must not automatically be treated as a business-level conflict.
+Application tests must work without a real database, messaging platform, system clock, or nondeterministic ID generator. Verify observable behavior rather than a particular locking technique. Domain tests cover business invariants and algorithms; each repository implementation must also pass persistence and consistency coverage.
 
-### 9.2 Compatible Concurrent Operations
+### Use Cases and Access
 
-Concurrent operations that can be validly executed in sequence should be allowed to succeed.
+- Successful orchestration, correct DTOs, deterministic identifiers and time, and persistence of changes.
+- Equal read and modification access for current Group members with or without submissions.
+- No creator privileges; creator access ends on Group departure.
+- Newly joined members can access existing Open and Confirmed Sessions immediately.
+- Cross-Group access and impersonation are rejected for reads and writes.
+- Users cannot submit, modify, or withdraw another user's Availability through user-facing operations.
+- Trusted departure processing is separate from member-authorized withdrawal.
 
-Examples include:
+### Session Lifecycle and Queries
 
-- Different participants submitting their availability.
-- Different participants joining the same open session.
-- One participant submitting availability while another changes their time zone.
-- One participant submitting availability while another changes the session title.
+- Creation creates an Open Session with Group ID, creator ID, and no submission or required time zone.
+- A second Open Session is rejected; Confirmed Sessions have no count limit.
+- Confirmation is irreversible and freezes title, submissions, and selected time.
+- Confirmation and deletion each allow a new Open Session immediately.
+- Open and Confirmed Sessions can be permanently deleted with their submissions, regardless of dates.
+- Queries include the Open Session and upcoming, ongoing, and past Confirmed Sessions, including meetings ending exactly now.
+- Queries exclude deleted Sessions and other Groups, and never filter by requester submission status.
+- No Open Session and no own submission are valid results.
+- Group queries return one optional Open Session and reject multiple Open Sessions as inconsistent state.
+- Sessions are not automatically expired, deleted, or reopened; queries do not change status.
 
-The implementation must not unnecessarily reject these operations solely because they target the same session.
+### Availability and Time Zones
 
-Internal contention should be resolved transparently whenever it can be resolved safely.
+- Nonempty first submissions create records; replacements replace the entire submission.
+- Empty submissions and invalid IANA time zones are rejected without changes.
+- Duplicate, overlapping, and adjacent ranges normalize correctly.
+- Per-submission time zones can differ across Sessions; time zone changes retain UTC instants.
+- Withdrawal removes both time zone and ranges, preserves member permissions, and allows resubmission.
+- Nonexistent removal in an Open Session is a no-op; removal of the last submission preserves the Session.
+- Submission, replacement, withdrawal, and time zone changes are rejected after confirmation.
+- Past ranges can be submitted, replaced, persisted, and returned in individual queries and Session details. Common Availability calculations and confirmation eligibility continue to exclude past portions.
+- Submission, replacement, and individual Availability queries do not consult the clock, including on retried submissions. Display filtering belongs to adapters.
+- Existing entirely past submissions remain distinct from absent submissions.
 
-### 9.3 Incompatible Concurrent Operations
+### Departure Events
 
-Some operations may change whether another operation remains valid.
+- Departure removes only the user's submission in the applicable Open Session.
+- Confirmed Session submissions remain unchanged, while departed users lose access.
+- No applicable Open Session or no submission produces no changes.
+- Duplicate event handling is safe, and stale events preserve post-rejoin submissions.
+- Rejoining does not restore removed Availability.
+- Processing bound to one Session cannot remove Availability from a replacement Session.
 
-Examples include:
+### Common Availability and Confirmation
 
-- Two participants attempting to confirm the same open session.
-- A participant submitting availability while another confirms the session.
-- A participant joining while another cancels the session.
+- Intersection includes all existing submissions and excludes absent or removed ones.
+- No submissions and no overlap both produce no common Availability.
+- Minimum duration defaults to one hour; explicit zero disables it; negatives fail; equal durations are included.
+- Result conditions distinguish no submissions, no current overlap, duration-filtered emptiness, and matching ranges.
+- Any current member can confirm without their own submission or unanimous approval.
+- Confirmation rejects ranges outside current or future common Availability and uses the latest persisted submissions.
+- Query duration filtering does not impose a confirmation minimum.
 
-The outcome must be consistent with a valid sequential execution of the operations.
+### Persistence, Errors, and Concurrency
 
-If an operation becomes invalid because another operation has already changed the session state, the operation must fail with an appropriate error.
+- Duplicate IDs never overwrite existing Sessions.
+- Concurrent creation cannot violate Group-level Open Session uniqueness.
+- Different users' concurrent submissions preserve both records; same-user writes follow last-successful-write-wins.
+- Compatible operations preserve unrelated changes.
+- Confirmation, submission, removal, departure, and deletion races follow valid sequential outcomes.
+- Stale operations against deleted IDs cannot mutate or recreate other Sessions.
+- Failed operations preserve authoritative state and error classifications and causes.
+- Returned snapshots, collections, and DTOs cannot mutate persisted state.
+- Retried operations revalidate current rules and refresh time; unresolvable conflicts return errors.
 
-For example:
+## 10. Boundaries and Deferred Decisions
 
-- Two concurrent confirmation requests cannot both successfully transition the same open session to a confirmed state.
-- If confirmation occurs before an availability submission, the submission must fail because the session is no longer open.
-- If an availability submission occurs before confirmation, confirmation must be validated against the updated availability.
-- If cancellation occurs before a join operation, the join operation must fail.
+The Application layer must not implement platform authentication, membership event detection, conversation state, display names, calendar rendering, UI slot generation, local input interpretation, time formatting, message construction, notification delivery, or database-specific queries and schemas.
 
-The user must be informed when the requested operation cannot be completed.
+The adapter establishes identity and Group membership, receives and interprets membership events, handles platform delivery and ordering, and invokes the trusted departure use case. Platform-specific membership event detection and recovery remain deferred until adapter implementation, subject to the required stale-event protection.
 
-### 9.4 Concurrent Availability Submissions by the Same Participant
+Other deferred design decisions include exact service/repository signatures, DTO fields, concurrency technology, bounded retry strategy, error helpers, and identifier collision handling beyond preventing overwrites. These decisions must preserve the authoritative function specification.
 
-Availability submissions follow a Last Write Wins policy for the same participant.
+Session membership rosters, confirmation revocation, cancellation states, automatic expiration or deletion, and participant-based active-only listing are outside the revised feature set. Availability editing-screen version checks are not required by last-successful-write-wins; this does not relax departure-event freshness requirements.
 
-- The last successfully persisted submission becomes the participant's authoritative availability.
-- Successful persistence order determines the final result, rather than request creation time or arrival time.
-- An older editing screen does not, by itself, make a submission invalid.
-- Each submission replaces only the submitting participant's availability.
-- A submission must never overwrite another participant's availability or unrelated session changes.
-- Every successful submission must satisfy the applicable domain rules at the time of its authoritative update.
-
-Participant-specific version checks and stale editing screen detection are not required.
-
-Internal versioning may still be introduced as part of the persistence implementation.
-
-Intentional replacement of the same participant's availability must be distinguished from unintended lost updates affecting other participants or unrelated session state.
-
-### 9.5 Conflict Resolution
-
-Internal concurrency conflicts should be resolved transparently whenever doing so is safe and consistent with the defined business policies.
-
-If a conflict cannot be safely resolved, the application service must return an appropriate error.
-
-If an operation is re-executed against a newer session state, all relevant domain validations must be performed again.
-
-Any time-dependent validation must use a newly obtained current instant.
-
-Automatic retries, if introduced, must be bounded.
-
-Retries must not bypass domain validation, duplicate unintended side effects, or violate the defined Last Write Wins policy.
-
-### 9.6 Implementation Independence
-
-This specification defines required consistency guarantees and observable behavior rather than a particular concurrency control technology.
-
-Possible implementation mechanisms include:
-
-- Serialized updates.
-- Database transactions.
-- Pessimistic locking.
-- Optimistic locking with safe retries.
-
-The concrete mechanism will be selected during repository design.
-
-## 10. Required Domain Layer Changes
-
-The following changes must be applied to the existing domain model to support the application layer.
-
-### 10.1 Participant Enumeration
-
-Add the following method to `Session`:
-
-```go
-func (s *Session) Participants() []Participant
-```
-
-The method must:
-
-- Return all current participants.
-- Return an empty collection when the session has no participants.
-- Return participant values without exposing the internal participant map.
-- Avoid exposing mutable references that allow callers to modify session state indirectly.
-
-The application service must use this method when constructing DTOs that require participant information.
-
-The application service must not access `Session.participants` directly.
-
-The method does not need to guarantee a particular participant ordering. Ordering required by a use case may be applied by the application service.
-
-### 10.2 Shared Error Handling
-
-Replace existing `errors.New()` calls in the domain model with the shared custom error type defined in the Error Handling section.
-
-The implementation must:
-
-- Assign appropriate error classifications to existing domain failures.
-- Preserve the original meaning of each error.
-- Preserve existing domain validation and authorization behavior.
-- Preserve underlying errors when applicable.
-- Update affected domain tests to verify error classifications rather than relying on error message matching.
-
-The shared error type must remain independent of application services, repository implementations, and external transport protocols.
-
-### 10.3 Domain Encapsulation
-
-The application service must use exposed domain operations and accessors when interacting with domain objects.
-
-Additional read-only accessors may be introduced when required for DTO construction or application-level queries.
-
-Such accessors must not expose mutable internal state or introduce application-specific business logic into the domain model.
-
-### 10.4 Constraints
-
-All required domain changes must:
-
-- Preserve existing business rules and invariants.
-- Preserve the distinction between unsubmitted and submitted-empty availability.
-- Preserve the existing session lifecycle.
-- Preserve participant permissions.
-- Preserve existing time range and availability semantics.
-- Avoid introducing dependencies on application services, repositories, or DTOs.
-- Avoid unrelated domain refactoring.
-
-## 11. Testing
-
-The application service must be testable without a real database, chatbot platform, external identifier generator, or system clock.
-
-Tests must cover application orchestration, access control, query policies, persistence behavior, and consistency guarantees.
-
-### 11.1 Use Case Execution
-
-- Successful execution of each use case.
-- Correct invocation of domain operations.
-- Correct construction of response DTOs.
-- Predictable identifier generation.
-- Deterministic time-dependent operations.
-- Correct persistence of successful changes.
-
-### 11.2 Access Control
-
-- Current participants can retrieve session information.
-- Unsubmitted participants have the same read access as submitted participants.
-- Non-participants cannot retrieve protected session information.
-- Former participants lose read access after leaving.
-- The creator has no special read privileges after leaving.
-- Non-participants can attempt to join an open session.
-- Cancelled and confirmed sessions remain readable by current participants.
-
-### 11.3 Active Session Queries
-
-- Open sessions associated with the requester are included.
-- Open sessions are not excluded based on age.
-- Open sessions are included regardless of participant submission status.
-- Future confirmed meetings are included.
-- Confirmed meetings currently in progress are included.
-- Confirmed meetings ending exactly at the current instant are excluded.
-- Confirmed meetings that have already ended are excluded.
-- Cancelled sessions are excluded.
-- Sessions in which the requester is not a current participant are excluded.
-- Open and confirmed sessions are returned as separate collections.
-- Confirmed sessions are ordered by confirmed start instant.
-- Revoking confirmation makes the session eligible as an open session.
-- Cancelling a session removes it from active session query results.
-- Active session queries do not modify stored session status.
-
-### 11.4 Availability and Query Policies
-
-- Past availability portions are excluded from relevant query results.
-- Submissions containing past ranges are accepted and stored without clipping.
-- Unsubmitted and submitted-empty availability remain distinguishable.
-- Minimum duration defaults to one hour.
-- Explicit zero duration disables filtering.
-- Negative durations are rejected.
-- Ranges equal to the minimum duration are included.
-- Common availability result conditions remain distinguishable.
-- Unsubmitted participants are identified in common availability results.
-- Minimum duration query filtering does not restrict confirmation.
-- Confirmation is validated against current authoritative availability rather than stale query results.
-
-### 11.5 Error and Persistence Handling
-
-- Session retrieval failures.
-- Nonexistent sessions.
-- Domain operation failures.
-- Persistence failures.
-- Duplicate session identifiers.
-- Preservation of error classifications and underlying causes.
-- Prevention of partial or unintended persisted changes.
-- Prevention of mutation through returned DTOs.
-
-### 11.6 Concurrency
-
-- Concurrent submissions by different participants preserve both submissions.
-- Concurrent submissions by the same participant follow Last Write Wins.
-- Availability submissions do not overwrite unrelated session changes.
-- Compatible concurrent operations can all succeed.
-- Concurrent confirmation attempts cannot produce inconsistent confirmed state.
-- Concurrent lifecycle changes and availability submissions produce outcomes consistent with valid sequential execution.
-- Retried operations revalidate domain rules against the latest authoritative state.
-- Time-dependent retries obtain a new current instant.
-- Unresolvable conflicts return appropriate errors.
-
-### 11.7 Required Domain Changes
-
-- `Session.Participants()` returns all current participants.
-- Participant enumeration works for empty sessions.
-- Returned participant collections do not expose mutable session state.
-- Domain errors expose the appropriate custom error classifications.
-- Existing domain behavior remains unchanged.
-
-### 11.8 Testing Boundaries
-
-Application tests should verify observable behavior without depending unnecessarily on a particular concurrency control implementation.
-
-Detailed tests of domain invariants and algorithms remain the responsibility of domain-level tests.
-
-Repository implementations must also be tested against the required persistence and consistency contract.
-
-An in-memory repository may be used to test application behavior before introducing a database-backed implementation.
-
-## 12. Out of Scope
-
-The application service must not implement:
-
-- Chatbot commands or callback handling.
-- Platform-specific authentication.
-- Calendar rendering.
-- Time slot generation for presentation.
-- Interpretation of local date and time inputs.
-- Conversion of local time inputs into unambiguous UTC instants.
-- User-facing date and time formatting.
-- User-facing message construction and translation.
-- Database schemas or database-specific queries.
-- Notification delivery.
-
-These responsibilities belong to external adapters or separately defined components.
-
-The following features are also outside the current scope:
-
-- General-purpose session listing.
-- Historical session listing.
-- Automatic session expiration.
-- Automatic cancellation of empty sessions.
-- Participant-specific availability version management.
-- Stale availability editing screen detection.
-
-## 13. Deferred Decisions
-
-The following decisions are intentionally deferred:
-
-- Exact repository interface and persistence contract signatures.
-- Concrete concurrency control mechanism.
-- Internal retry strategy and retry limits, if applicable.
-- Exact application service method signatures.
-- Exact DTO structures and field definitions.
-- Ordering policy for open sessions in active session queries.
-- Whether individual participant availability requires a dedicated query or is included in session details.
-- User notification behavior when missing submissions change between the initial warning and final confirmation.
-- Concrete error construction helpers and implementation details.
-- Handling of session identifier collisions beyond preventing existing sessions from being overwritten.
-
-These decisions must be made without violating the business policies and consistency guarantees established in this specification.
-
-## 14. Implementation Guidelines
-
-- Implement only the abstractions required by the defined use cases.
-- Derive repository interfaces from application requirements.
-- Do not introduce database-specific dependencies into the scheduling package.
-- Keep domain validation within the domain model.
-- Keep application orchestration within the application service.
-- Preserve domain encapsulation despite the shared Go package.
-- Avoid unnecessary interfaces, DTOs, error classifications, and architectural layers.
-- Follow existing project formatting conventions, including blank lines between logical blocks and readable formatting of long expressions.
-- Update affected tests whenever existing domain interfaces or error behavior change.
-- Run all domain and application tests after implementation.
-- Do not introduce unrelated features or refactoring.
-
-The application service should remain simple, testable, and independent of infrastructure while preserving all established scheduling rules and consistency guarantees.
+Implement only abstractions required by these use cases. Keep business validation in the domain, orchestration in the Application layer, and infrastructure outside both. Update affected tests and run domain, application, and persistence checks when implementing the revised behavior.

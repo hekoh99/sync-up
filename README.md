@@ -1,5 +1,27 @@
 # Sync Up
 
+SyncUp helps group chats find common meeting times across time zones. Each chat
+is a Group with at most one Open Session and any number of Confirmed Sessions.
+Current Group members have equal access without joining individual Sessions.
+Members submit nonempty Availability; any member may permanently confirm a
+current or future common time range or delete a Session.
+
+## Documentation
+
+- [Function specification](docs/function-specification-doc.md): authoritative business rules.
+- [Project guide](docs/project-guide.md): feature overview and development status.
+- [Domain rules](docs/domain-rules.md): target domain model and invariants.
+- [Application service specification](docs/service-layer-rules.md): use cases, access control, persistence contracts, and testing requirements.
+
+The design documents describe the revised target behavior. Existing scheduling
+code and persistence still require alignment with the function specification;
+the development instructions below describe the current project setup.
+
+Session identity and lifecycle now use Groups and irreversible confirmation.
+Availability still uses the existing `Participant` data holder. The revised
+submission and removal model, one Open Session per Group enforcement, and
+Session deletion remain follow-up work.
+
 ## Development
 
 Install the Go version specified in `go.mod`. From the project root:
@@ -28,7 +50,9 @@ an in-memory database. The SQLite driver uses CGO, so building requires a C
 compiler and CGO enabled.
 
 SQLite stores timestamps in UTC using its native date-time format. Persisted
-timestamps must have a UTC year from 0000 through 9999. Existing versioned
-databases are upgraded automatically when their timestamps are in this range.
-Existing unversioned databases are rejected without changes; create a new
-database file or migrate their data explicitly.
+timestamps must have a UTC year from 0000 through 9999. Empty versioned
+databases are upgraded automatically. Populated databases from
+the earlier Session model lack Group IDs and require an explicit data migration
+to associate Sessions with real chat groups; opening them is rejected without
+changes. Existing unversioned databases are also rejected without changes.
+Create a new database file or migrate legacy data explicitly.
