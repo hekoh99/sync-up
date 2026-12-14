@@ -15,7 +15,7 @@
 
 - **Group:** A chat room identified by its Group ID. Membership is managed by the messaging platform; SyncUp stores no separate membership roster.
 - **Session:** A scheduling aggregate belonging to exactly one Group.
-- **Availability submission:** A user's identity, time zone, and nonempty collection of available time ranges within a Session.
+- **AvailabilitySubmission:** A user's identity, time zone, and nonempty collection of available time ranges within a Session. A record's existence represents a submission; there is no separate submitted flag.
 - **TimeRange:** A half-open interval with a start strictly before its end.
 - **Common Availability:** The intersection of all existing Availability submissions within a Session.
 
@@ -84,6 +84,8 @@ There is no independent Session membership or join/leave operation. A submission
 - Stored ranges are not automatically deleted when they become past ranges. Past portions are excluded from common Availability calculations and confirmation eligibility.
 - A submission containing only past ranges still exists and contributes to the intersection, even though it has no current or future Availability.
 - Empty query or intersection results are valid; they are distinct from an invalid empty submission.
+- Creation and reconstitution validate the same submission invariants, including nonempty ranges, valid time ranges, nonblank User ID, and a valid IANA time zone. The server-dependent `Local` zone is invalid.
+- Session reconstitution rejects invalid submissions and duplicate submission User IDs. Read accessors return submission values without exposing the internal map or mutable ranges.
 - Availability is stored as selected UTC instants rather than an indefinitely generated collection of future slots.
 
 ## Availability Removal

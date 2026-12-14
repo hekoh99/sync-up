@@ -63,18 +63,18 @@ func (s *Service) GetSession(ctx context.Context, sessionID, groupID string) (Se
 		return SessionDetailsDTO{}, err
 	}
 
-	participants := session.Participants()
-	sort.Slice(participants, func(i, j int) bool {
-		return participants[i].UserID() < participants[j].UserID()
+	submissions := session.Submissions()
+	sort.Slice(submissions, func(i, j int) bool {
+		return submissions[i].UserID() < submissions[j].UserID()
 	})
 
 	details := SessionDetailsDTO{
-		SessionID:    session.ID(),
-		GroupID:      session.GroupID(),
-		Title:        session.Title(),
-		CreatorID:    session.CreatorID(),
-		Status:       string(session.Status()),
-		Participants: make([]ParticipantDetailsDTO, 0, len(participants)),
+		SessionID:   session.ID(),
+		GroupID:     session.GroupID(),
+		Title:       session.Title(),
+		CreatorID:   session.CreatorID(),
+		Status:      string(session.Status()),
+		Submissions: make([]AvailabilitySubmissionDTO, 0, len(submissions)),
 	}
 
 	if confirmed, ok := session.ConfirmedTime(); ok {
@@ -82,15 +82,8 @@ func (s *Service) GetSession(ctx context.Context, sessionID, groupID string) (Se
 		details.ConfirmedTime = &confirmedDTO
 	}
 
-	for _, participant := range participants {
-		availability, submitted := participant.Availability()
-		participantDetails := ParticipantDetailsDTO{
-			UserID:       participant.UserID(),
-			TimeZone:     participant.TimeZone(),
-			Availability: toParticipantAvailabilityDTO(availability, submitted),
-		}
-
-		details.Participants = append(details.Participants, participantDetails)
+	for _, submission := range submissions {
+		details.Submissions = append(details.Submissions, toAvailabilitySubmissionDTO(submission))
 	}
 
 	return details, nil
@@ -199,24 +192,24 @@ func (s *Service) UpdateTimeZone(ctx context.Context, sessionID, groupID, userID
 	return nil
 }
 
-func (s *Service) GetMyAvailability(ctx context.Context, sessionID, groupID, userID string) (ParticipantAvailabilityDTO, error) {
+func (s *Service) GetMyAvailability(ctx context.Context, sessionID, groupID, userID string) (*AvailabilitySubmissionDTO, error) {
 	session, err := s.repository.Get(ctx, sessionID)
 	if err != nil {
-		return ParticipantAvailabilityDTO{}, serviceRepositoryError("Service.GetMyAvailability", err)
+		return nil, serviceRepositoryError("Service.GetMyAvailability", err)
 	}
 
 	if err := requireGroup(session, groupID); err != nil {
-		return ParticipantAvailabilityDTO{}, err
+		return nil, err
 	}
 
-	participant, ok := session.FindParticipantByID(userID)
+	submission, ok := session.FindSubmissionByUserID(userID)
 	if !ok {
-		return toParticipantAvailabilityDTO(Availability{}, false), nil
+		return nil, nil
 	}
 
-	availability, submitted := participant.Availability()
+	result := toAvailabilitySubmissionDTO(submission)
 
-	return toParticipantAvailabilityDTO(availability, submitted), nil
+	return &result, nil
 }
 
 func (s *Service) SubmitAvailability(
@@ -268,7 +261,6 @@ func (s *Service) GetCommonAvailability(
 	}
 
 	common := session.CommonAvailability(s.now())
-	unsubmitted := session.UnsubmittedUserIDs()
 	ranges := common.Ranges()
 	filtered := make([]TimeRangeDTO, 0, len(ranges))
 
@@ -279,10 +271,9 @@ func (s *Service) GetCommonAvailability(
 	}
 
 	return CommonAvailabilityDTO{
-		SubmittedParticipantCount: session.ParticipantCount() - len(unsubmitted),
-		HasCommonAvailability:     !common.IsEmpty(),
-		Ranges:                    filtered,
-		UnsubmittedUserIDs:        unsubmitted,
+		SubmissionCount:       session.SubmissionCount(),
+		HasCommonAvailability: !common.IsEmpty(),
+		Ranges:                filtered,
 	}, nil
 }
 

@@ -1,7 +1,6 @@
 package scheduling
 
 import (
-	"sort"
 	"strings"
 	"time"
 )
@@ -16,13 +15,13 @@ const (
 // Session owns scheduling data and the meeting lifecycle within a chat group.
 // Group membership and authorization are established outside the domain.
 type Session struct {
-	id           string
-	groupID      string
-	creatorID    string
-	title        string
-	status       SessionStatus
-	participants map[string]Participant
-	confirmed    TimeRange
+	id          string
+	groupID     string
+	creatorID   string
+	title       string
+	status      SessionStatus
+	submissions map[string]AvailabilitySubmission
+	confirmed   TimeRange
 }
 
 func NewSession(id, groupID, title, creatorID string) (*Session, error) {
@@ -36,12 +35,12 @@ func NewSession(id, groupID, title, creatorID string) (*Session, error) {
 	}
 
 	return &Session{
-		id:           id,
-		groupID:      groupID,
-		creatorID:    creatorID,
-		title:        title,
-		status:       SessionOpen,
-		participants: make(map[string]Participant),
+		id:          id,
+		groupID:     groupID,
+		creatorID:   creatorID,
+		title:       title,
+		status:      SessionOpen,
+		submissions: make(map[string]AvailabilitySubmission),
 	}, nil
 }
 
@@ -69,26 +68,26 @@ func (s *Session) ConfirmedTime() (TimeRange, bool) {
 	return s.confirmed, s.status == SessionConfirmed
 }
 
-func (s *Session) FindParticipantByID(userID string) (Participant, bool) {
-	participant, ok := s.participants[userID]
+func (s *Session) FindSubmissionByUserID(userID string) (AvailabilitySubmission, bool) {
+	submission, ok := s.submissions[userID]
 
-	return participant, ok
+	return submission, ok
 }
 
-// Participants returns the existing availability records, not a Group membership roster.
-// Participant remains the availability data holder until the submission model is refactored.
-func (s *Session) Participants() []Participant {
-	participants := make([]Participant, 0, len(s.participants))
+// Submissions returns values without exposing the internal submission map.
+func (s *Session) Submissions() []AvailabilitySubmission {
+	submissions := make([]AvailabilitySubmission, 0, len(s.submissions))
 
-	for _, participant := range s.participants {
-		participants = append(participants, participant)
+	for _, submission := range s.submissions {
+		submissions = append(submissions, submission)
 	}
 
-	return participants
+	return submissions
 }
 
-func (s *Session) ParticipantCount() int {
-	return len(s.participants)
+// SubmissionCount returns the number of existing availability submissions.
+func (s *Session) SubmissionCount() int {
+	return len(s.submissions)
 }
 
 func (s *Session) requireOpen() error {
@@ -126,16 +125,17 @@ func (s *Session) SetTimeZone(userID, zone string) error {
 		return err
 	}
 
-	participant, ok := s.participants[userID]
+	submission, ok := s.submissions[userID]
 	if !ok {
 		return newError(NotFound, "Session.SetTimeZone", "availability record does not exist")
 	}
 
-	if err := participant.SetTimeZone(zone); err != nil {
+	replacement, err := NewAvailabilitySubmission(userID, zone, submission.Availability())
+	if err != nil {
 		return err
 	}
 
-	s.participants[userID] = participant
+	s.submissions[userID] = replacement
 
 	return nil
 }
@@ -145,61 +145,46 @@ func (s *Session) SubmitAvailability(userID, timeZone string, availability Avail
 		return err
 	}
 
-	participant, err := NewParticipant(userID, timeZone)
+	submission, err := NewAvailabilitySubmission(userID, timeZone, availability)
 	if err != nil {
 		return err
 	}
 
-	if err := participant.SubmitAvailability(availability); err != nil {
-		return err
-	}
-
-	s.participants[userID] = participant
+	s.submissions[userID] = submission
 
 	return nil
 }
 
-// CommonAvailability intersects submitted availability records from the given instant.
+// RemoveAvailability withdraws the entire submission. Absence is a no-op while Open.
+func (s *Session) RemoveAvailability(userID string) error {
+	if err := s.requireOpen(); err != nil {
+		return err
+	}
+
+	delete(s.submissions, userID)
+
+	return nil
+}
+
+// CommonAvailability intersects all submissions and excludes past portions.
 func (s *Session) CommonAvailability(now time.Time) Availability {
 	var common Availability
-	hasSubmission := false
+	first := true
 
-	for _, participant := range s.participants {
-		availability, submitted := participant.AvailabilityFrom(now) // 과거 시간 범위 제외
-
-		if !submitted {
-			continue
+	for _, submission := range s.submissions {
+		if first {
+			common = submission.Availability()
+			first = false
+		} else {
+			common = common.Intersect(submission.Availability())
 		}
-
-		if !hasSubmission {
-			common = availability
-			hasSubmission = true
-			continue
-		}
-
-		common = common.Intersect(availability)
 
 		if common.IsEmpty() {
 			break
 		}
 	}
 
-	return common
-}
-
-// UnsubmittedUserIDs describes retained availability records, not Group membership.
-func (s *Session) UnsubmittedUserIDs() []string {
-	var ids []string
-
-	for id, participant := range s.participants {
-		if !participant.submitted {
-			ids = append(ids, id)
-		}
-	}
-
-	sort.Strings(ids)
-
-	return ids
+	return common.From(now)
 }
 
 func (s *Session) Confirm(selected TimeRange, now time.Time) error {
@@ -233,13 +218,13 @@ func (s *Session) Confirm(selected TimeRange, now time.Time) error {
 
 // SessionState describes an existing session independently of storage.
 type SessionState struct {
-	ID           string
-	GroupID      string
-	CreatorID    string
-	Title        string
-	Status       SessionStatus
-	Participants []Participant
-	Confirmed    *TimeRange
+	ID          string
+	GroupID     string
+	CreatorID   string
+	Title       string
+	Status      SessionStatus
+	Submissions []AvailabilitySubmission
+	Confirmed   *TimeRange
 }
 
 // ReconstituteSession restores structural state without executing transitions.
@@ -278,31 +263,31 @@ func ReconstituteSession(state SessionState) (*Session, error) {
 		)
 	}
 
-	participants := make(map[string]Participant, len(state.Participants))
+	submissions := make(map[string]AvailabilitySubmission, len(state.Submissions))
 
-	for _, participant := range state.Participants {
-		if _, exists := participants[participant.UserID()]; exists {
+	for _, submission := range state.Submissions {
+		if _, exists := submissions[submission.UserID()]; exists {
 			return nil, newError(
 				InvalidInput,
 				"ReconstituteSession",
-				"duplicate participant ID",
+				"duplicate submission user ID",
 			)
 		}
 
-		if err := participant.validate(); err != nil {
+		if err := submission.validate("ReconstituteSession"); err != nil {
 			return nil, err
 		}
 
-		participants[participant.UserID()] = participant
+		submissions[submission.UserID()] = submission
 	}
 
 	session := &Session{
-		id:           state.ID,
-		groupID:      state.GroupID,
-		creatorID:    state.CreatorID,
-		title:        state.Title,
-		status:       state.Status,
-		participants: participants,
+		id:          state.ID,
+		groupID:     state.GroupID,
+		creatorID:   state.CreatorID,
+		title:       state.Title,
+		status:      state.Status,
+		submissions: submissions,
 	}
 
 	if state.Confirmed != nil {

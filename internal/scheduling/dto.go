@@ -18,26 +18,23 @@ type SessionDetailsDTO struct {
 	Title         string
 	CreatorID     string
 	Status        string
-	Participants  []ParticipantDetailsDTO
+	Submissions   []AvailabilitySubmissionDTO
 	ConfirmedTime *TimeRangeDTO
 }
 
-type ParticipantDetailsDTO struct {
-	UserID       string
-	TimeZone     string
-	Availability ParticipantAvailabilityDTO
-}
-
-type ParticipantAvailabilityDTO struct {
-	Submitted bool
-	Ranges    []TimeRangeDTO
+type AvailabilitySubmissionDTO struct {
+	UserID   string
+	TimeZone string
+	Ranges   []TimeRangeDTO
 }
 
 type CommonAvailabilityDTO struct {
-	SubmittedParticipantCount int
-	HasCommonAvailability     bool
-	Ranges                    []TimeRangeDTO
-	UnsubmittedUserIDs        []string
+	SubmissionCount int
+	// HasCommonAvailability reports whether current or future common availability
+	// exists before minimum-duration filtering. It may be true when Ranges is empty.
+	HasCommonAvailability bool
+	// Ranges contains common availability after minimum-duration filtering.
+	Ranges []TimeRangeDTO
 }
 
 type GroupSessionsDTO struct {
@@ -73,9 +70,10 @@ func toTimeRangeDTOs(ranges []TimeRange) []TimeRangeDTO {
 	return result
 }
 
-func toParticipantAvailabilityDTO(availability Availability, submitted bool) ParticipantAvailabilityDTO {
-	return ParticipantAvailabilityDTO{
-		Submitted: submitted,
-		Ranges:    toTimeRangeDTOs(availability.Ranges()),
+func toAvailabilitySubmissionDTO(submission AvailabilitySubmission) AvailabilitySubmissionDTO {
+	return AvailabilitySubmissionDTO{
+		UserID:   submission.UserID(),
+		TimeZone: submission.TimeZone(),
+		Ranges:   toTimeRangeDTOs(submission.Availability().Ranges()),
 	}
 }

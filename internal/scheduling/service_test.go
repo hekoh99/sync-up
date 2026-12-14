@@ -16,10 +16,10 @@ type serviceTestRepository struct {
 
 func copyTestSession(session *Session) *Session {
 	copy := *session
-	copy.participants = make(map[string]Participant, len(session.participants))
+	copy.submissions = make(map[string]AvailabilitySubmission, len(session.submissions))
 
-	for id, participant := range session.participants {
-		copy.participants[id] = participant
+	for id, submission := range session.submissions {
+		copy.submissions[id] = submission
 	}
 
 	return &copy
@@ -185,30 +185,30 @@ func TestServiceSessionInformationAndSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if details.SessionID != "id" || details.Title != "Meeting" || details.CreatorID != "creator" || details.Status != string(SessionOpen) || len(details.Participants) != 1 || details.ConfirmedTime != nil {
+	if details.SessionID != "id" || details.Title != "Meeting" || details.CreatorID != "creator" || details.Status != string(SessionOpen) || len(details.Submissions) != 1 || details.ConfirmedTime != nil {
 		t.Fatalf("unexpected session details: %+v", details)
 	}
 
-	for i := range details.Participants {
-		participant := &details.Participants[i]
-		if participant.UserID == "creator" {
-			if !participant.Availability.Submitted || len(participant.Availability.Ranges) != 1 {
+	for i := range details.Submissions {
+		submission := &details.Submissions[i]
+		if submission.UserID == "creator" {
+			if len(submission.Ranges) != 1 {
 				t.Fatal("submitted availability missing")
 			}
 
-			participant.Availability.Ranges[0].Start = start.Add(time.Hour)
+			submission.Ranges[0].Start = start.Add(time.Hour)
 		}
 	}
 
-	details.Participants[0].UserID = "changed"
+	details.Submissions[0].UserID = "changed"
 
 	fresh, err := service.GetSession(ctx, "id", "group")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	for _, participant := range fresh.Participants {
-		if participant.UserID == "creator" && !participant.Availability.Ranges[0].Start.Equal(start) {
+	for _, submission := range fresh.Submissions {
+		if submission.UserID == "creator" && !submission.Ranges[0].Start.Equal(start) {
 			t.Fatal("DTO mutation changed stored availability")
 		}
 	}
@@ -235,8 +235,8 @@ func TestServiceSessionInformationAndSettings(t *testing.T) {
 		t.Fatalf("title not persisted: %v", err)
 	}
 
-	for _, participant := range fresh.Participants {
-		if participant.UserID == "creator" && (participant.TimeZone != "Asia/Seoul" || !participant.Availability.Ranges[0].Start.Equal(start)) {
+	for _, submission := range fresh.Submissions {
+		if submission.UserID == "creator" && (submission.TimeZone != "Asia/Seoul" || !submission.Ranges[0].Start.Equal(start)) {
 			t.Fatal("timezone update changed availability or was not persisted")
 		}
 	}
@@ -318,27 +318,27 @@ func TestGetSessionReturnsCompleteAndOrderedSubmissions(t *testing.T) {
 		"b",
 		"c",
 	} {
-		if details.Participants[i].UserID != id {
-			t.Fatalf("participants not ordered: %+v", details.Participants)
+		if details.Submissions[i].UserID != id {
+			t.Fatalf("submissions not ordered: %+v", details.Submissions)
 		}
 	}
 
-	pastResult := details.Participants[0].Availability
-	if !pastResult.Submitted || len(pastResult.Ranges) != 1 ||
+	pastResult := details.Submissions[0]
+	if len(pastResult.Ranges) != 1 ||
 		!pastResult.Ranges[0].Start.Equal(past.Start()) || !pastResult.Ranges[0].End.Equal(past.End()) {
 		t.Fatal("session details must retain entirely past availability")
 	}
 
-	for _, participant := range details.Participants[1:3] {
-		ranges := participant.Availability.Ranges
-		if !participant.Availability.Submitted || len(ranges) != 1 ||
+	for _, submission := range details.Submissions[1:3] {
+		ranges := submission.Ranges
+		if len(ranges) != 1 ||
 			!ranges[0].Start.Equal(crossing.Start()) || !ranges[0].End.Equal(crossing.End()) {
-			t.Fatalf("session details changed stored range: %+v", participant)
+			t.Fatalf("session details changed stored range: %+v", submission)
 		}
 	}
 
-	stored, _ := repository.sessions["id"].FindParticipantByID("b")
-	storedAvailability, _ := stored.Availability()
+	stored, _ := repository.sessions["id"].FindSubmissionByUserID("b")
+	storedAvailability := stored.Availability()
 	if !storedAvailability.Ranges()[0].Start().Equal(crossing.Start()) {
 		t.Fatal("query modified stored availability")
 	}
@@ -369,12 +369,12 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 	}
 
 	initial, err := service.GetMyAvailability(ctx, "id", "group", "a")
-	if err != nil || initial.Submitted || initial.Ranges == nil || len(initial.Ranges) != 0 {
+	if err != nil || initial != nil {
 		t.Fatalf("unsubmitted result: %+v, %v", initial, err)
 	}
 
 	common, err := service.GetCommonAvailability(ctx, "id", "group", nil)
-	if err != nil || common.SubmittedParticipantCount != 0 || common.HasCommonAvailability || len(common.Ranges) != 0 || len(common.UnsubmittedUserIDs) != 0 {
+	if err != nil || common.SubmissionCount != 0 || common.HasCommonAvailability || len(common.Ranges) != 0 {
 		t.Fatalf("no submissions: %+v, %v", common, err)
 	}
 
@@ -409,15 +409,15 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 		t.Fatal("submission must not depend on the current time")
 	}
 
-	storedParticipant, _ := repository.sessions["id"].FindParticipantByID("a")
-	stored, _ := storedParticipant.Availability()
+	storedSubmission, _ := repository.sessions["id"].FindSubmissionByUserID("a")
+	stored := storedSubmission.Availability()
 	if len(stored.Ranges()) != 3 || !stored.Ranges()[0].Start().Equal(past.Start()) {
 		t.Fatal("submission clipped past availability")
 	}
 
 	beforeQuery := clockCalls
 	myAvailability, err := service.GetMyAvailability(ctx, "id", "group", "a")
-	if err != nil || !myAvailability.Submitted || len(myAvailability.Ranges) != 3 || !myAvailability.Ranges[0].Start.Equal(past.Start()) {
+	if err != nil || myAvailability == nil || len(myAvailability.Ranges) != 3 || !myAvailability.Ranges[0].Start.Equal(past.Start()) {
 		t.Fatalf("complete availability: %+v, %v", myAvailability, err)
 	}
 
@@ -426,7 +426,7 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 	}
 
 	common, err = service.GetCommonAvailability(ctx, "id", "group", nil)
-	if err != nil || common.SubmittedParticipantCount != 1 || !common.HasCommonAvailability || len(common.Ranges) != 1 || !common.Ranges[0].Start.Equal(oneHour.Start()) || len(common.UnsubmittedUserIDs) != 0 {
+	if err != nil || common.SubmissionCount != 1 || !common.HasCommonAvailability || len(common.Ranges) != 1 || !common.Ranges[0].Start.Equal(oneHour.Start()) {
 		t.Fatalf("default minimum: %+v, %v", common, err)
 	}
 
@@ -442,13 +442,15 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 		t.Fatalf("filtered overlap: %+v, %v", common, err)
 	}
 
-	if err := service.SubmitAvailability(ctx, "id", "group", "b", "UTC", Availability{}); err != nil {
+	requireErrorKind(t, service.SubmitAvailability(ctx, "id", "group", "b", "UTC", Availability{}), InvalidInput)
+	pastOnly, _ := NewAvailability([]TimeRange{past})
+	if err := service.SubmitAvailability(ctx, "id", "group", "b", "UTC", pastOnly); err != nil {
 		t.Fatal(err)
 	}
 
 	common, err = service.GetCommonAvailability(ctx, "id", "group", &zero)
-	if err != nil || common.SubmittedParticipantCount != 2 || common.HasCommonAvailability || len(common.Ranges) != 0 {
-		t.Fatalf("empty submission: %+v, %v", common, err)
+	if err != nil || common.SubmissionCount != 2 || common.HasCommonAvailability || len(common.Ranges) != 0 {
+		t.Fatalf("past-only submission: %+v, %v", common, err)
 	}
 
 	requireErrorKind(t, service.SubmitAvailability(ctx, "id", "other-group", "outsider", "UTC", availability), Forbidden)
@@ -456,7 +458,7 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 
 	failure := errors.New("storage unavailable")
 	repository.failure = failure
-	err = service.SubmitAvailability(ctx, "id", "group", "a", "UTC", Availability{})
+	err = service.SubmitAvailability(ctx, "id", "group", "a", "UTC", pastOnly)
 	requireErrorKind(t, err, Internal)
 
 	if !errors.Is(err, failure) {
@@ -464,8 +466,8 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 	}
 
 	repository.failure = nil
-	storedParticipant, _ = repository.sessions["id"].FindParticipantByID("a")
-	stored, _ = storedParticipant.Availability()
+	storedSubmission, _ = repository.sessions["id"].FindSubmissionByUserID("a")
+	stored = storedSubmission.Availability()
 	if len(stored.Ranges()) != 3 {
 		t.Fatal("failed submission modified stored availability")
 	}
@@ -488,6 +490,10 @@ func TestServiceConcurrentAvailabilitySubmissions(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r, _ := NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := NewAvailability([]TimeRange{r})
+
 	results := make(chan error, 2)
 
 	for _, id := range []string{
@@ -495,7 +501,7 @@ func TestServiceConcurrentAvailabilitySubmissions(t *testing.T) {
 		"b",
 	} {
 		go func() {
-			results <- service.SubmitAvailability(ctx, "id", "group", id, "UTC", Availability{})
+			results <- service.SubmitAvailability(ctx, "id", "group", id, "UTC", availability)
 		}()
 	}
 
@@ -505,9 +511,9 @@ func TestServiceConcurrentAvailabilitySubmissions(t *testing.T) {
 		}
 	}
 
-	for _, participant := range repository.sessions["id"].Participants() {
-		if _, submitted := participant.Availability(); !submitted {
-			t.Fatalf("submission lost for %s", participant.UserID())
+	for _, submission := range repository.sessions["id"].Submissions() {
+		if submission.Availability().IsEmpty() {
+			t.Fatalf("submission lost for %s", submission.UserID())
 		}
 	}
 }
@@ -575,7 +581,7 @@ func TestServiceGroupBoundaryAndLifecycle(t *testing.T) {
 	}
 
 	details, err := service.GetSession(ctx, "session", "group")
-	if err != nil || details.GroupID != "group" || len(details.Participants) != 0 {
+	if err != nil || details.GroupID != "group" || len(details.Submissions) != 0 {
 		t.Fatalf("created session: %+v, %v", details, err)
 	}
 
@@ -604,7 +610,7 @@ func TestServiceGroupBoundaryAndLifecycle(t *testing.T) {
 		t.Fatalf("short common range should be filtered from the default query: %+v, %v", common, err)
 	}
 
-	// Confirmation has no participant requirement or query-duration minimum.
+	// Confirmation has no submission requirement or query-duration minimum.
 	if err := service.ConfirmSession(ctx, "session", "group", r); err != nil {
 		t.Fatal(err)
 	}
@@ -620,7 +626,7 @@ func TestServiceGroupBoundaryAndLifecycle(t *testing.T) {
 		t.Fatalf("immutable confirmed session: %+v, %v", details, err)
 	}
 
-	if _, ok := repository.sessions["session"].FindParticipantByID("creator"); ok {
+	if _, ok := repository.sessions["session"].FindSubmissionByUserID("creator"); ok {
 		t.Fatal("creator received an automatic availability record")
 	}
 }
@@ -763,9 +769,9 @@ func TestSubmitAvailabilityRetryDoesNotUseClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	participant, _ := stored.FindParticipantByID("user")
-	got, _ := participant.Availability()
-	if clockCalls != 0 || participant.TimeZone() != "Asia/Seoul" || len(got.Ranges()) != 1 || got.Ranges()[0] != r {
+	submission, _ := stored.FindSubmissionByUserID("user")
+	got := submission.Availability()
+	if clockCalls != 0 || submission.TimeZone() != "Asia/Seoul" || len(got.Ranges()) != 1 || got.Ranges()[0] != r {
 		t.Fatal("retry depended on the clock or lost the complete replacement submission")
 	}
 }

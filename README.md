@@ -18,9 +18,14 @@ code and persistence still require alignment with the function specification;
 the development instructions below describe the current project setup.
 
 Session identity and lifecycle now use Groups and irreversible confirmation.
-Availability still uses the existing `Participant` data holder. The revised
-submission and removal model, one Open Session per Group enforcement, and
-Session deletion remain follow-up work.
+Availability uses nonempty `AvailabilitySubmission` records; a record exists
+only after submission and can be withdrawn while the Session is Open.
+Application withdrawal and Group departure use cases, one Open Session per
+Group enforcement, and Session deletion remain follow-up work.
+
+SQLite stores availability submissions and their ranges in separate tables.
+A submission row exists only for submitted availability; there is no membership
+roster or submission-status column. Aggregate writes remain atomic.
 
 ## Development
 
@@ -50,9 +55,6 @@ an in-memory database. The SQLite driver uses CGO, so building requires a C
 compiler and CGO enabled.
 
 SQLite stores timestamps in UTC using its native date-time format. Persisted
-timestamps must have a UTC year from 0000 through 9999. Empty versioned
-databases are upgraded automatically. Populated databases from
-the earlier Session model lack Group IDs and require an explicit data migration
-to associate Sessions with real chat groups; opening them is rejected without
-changes. Existing unversioned databases are also rejected without changes.
-Create a new database file or migrate legacy data explicitly.
+timestamps must have a UTC year from 0000 through 9999. The schema is consolidated
+into a single initial migration for fresh databases. Databases created with older
+development schemas are unsupported; use a new database file.

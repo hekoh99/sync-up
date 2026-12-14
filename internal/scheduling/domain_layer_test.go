@@ -108,57 +108,6 @@ func TestTimeRangeIntersection(t *testing.T) {
 	}
 }
 
-func TestParticipantSubmissionAndTimeZone(t *testing.T) {
-	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	p, err := NewParticipant("user", "America/Toronto")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := p.Availability(); ok {
-		t.Fatal("new participant already submitted")
-	}
-	for _, zone := range []string{"", "Local", "Not/A_Zone"} {
-		if p.SetTimeZone(zone) == nil {
-			t.Errorf("accepted invalid zone %q", zone)
-		}
-	}
-	if p.TimeZone() != "America/Toronto" {
-		t.Fatal("invalid zone changed participant")
-	}
-	past, _ := NewTimeRange(now.Add(-time.Hour), now.Add(time.Hour))
-	future, _ := NewTimeRange(now, now.Add(2*time.Hour))
-	pastAvailability, _ := NewAvailability([]TimeRange{past})
-	good, _ := NewAvailability([]TimeRange{future})
-	if err := p.SubmitAvailability(pastAvailability); err != nil {
-		t.Fatalf("past availability should be accepted: %v", err)
-	}
-	stored, ok := p.Availability()
-	if !ok || !stored.Ranges()[0].Start().Equal(past.Start()) {
-		t.Fatal("past availability was not preserved")
-	}
-	if err := p.SubmitAvailability(good); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.SetTimeZone("Asia/Seoul"); err != nil {
-		t.Fatal(err)
-	}
-	stored, ok = p.Availability()
-	if !ok || !stored.Ranges()[0].Start().Equal(now) {
-		t.Fatal("timezone changed instant")
-	}
-	clipped, ok := p.AvailabilityFrom(now.Add(time.Hour))
-	if !ok || !clipped.Ranges()[0].Start().Equal(now.Add(time.Hour)) {
-		t.Fatal("editing range not clipped")
-	}
-	if err := p.SubmitAvailability(Availability{}); err != nil {
-		t.Fatal(err)
-	}
-	stored, ok = p.Availability()
-	if !ok || len(stored.Ranges()) != 0 {
-		t.Fatal("empty submission lost its status")
-	}
-}
-
 func TestSessionAvailabilityAndLifecycle(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
@@ -168,7 +117,7 @@ func TestSessionAvailabilityAndLifecycle(t *testing.T) {
 	}
 
 	if session.GroupID() != "group" || session.CreatorID() != "creator" ||
-		session.Status() != SessionOpen || session.ParticipantCount() != 0 {
+		session.Status() != SessionOpen || session.SubmissionCount() != 0 {
 		t.Fatal("new session must belong to its group without creating availability records")
 	}
 
@@ -225,8 +174,7 @@ func TestSessionAvailabilityAndLifecycle(t *testing.T) {
 	}
 }
 
-// Submission validation will change in the separate availability model refactor.
-func TestSessionPreservesAvailabilitySemantics(t *testing.T) {
+func TestSessionRejectsEmptySubmissions(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	session, err := NewSession("session", "group", "Meeting", "creator")
 	if err != nil {
@@ -241,25 +189,25 @@ func TestSessionPreservesAvailabilitySemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := session.SubmitAvailability("b", "UTC", Availability{}); err != nil {
-		t.Fatal(err)
+	requireErrorKind(t, session.SubmitAvailability("b", "UTC", Availability{}), InvalidInput)
+	if _, ok := session.FindSubmissionByUserID("b"); ok {
+		t.Fatal("empty submission created a record")
 	}
-
-	if !session.CommonAvailability(now).IsEmpty() {
-		t.Fatal("submitted-empty record must still eliminate common availability")
+	if !session.CommonAvailability(now).Contains(selection) {
+		t.Fatal("rejected submission changed common availability")
 	}
 
 	if err := session.SubmitAvailability("b", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
-	if session.ParticipantCount() != 2 || !session.CommonAvailability(now).Contains(selection) {
+	if session.SubmissionCount() != 2 || !session.CommonAvailability(now).Contains(selection) {
 		t.Fatal("replacement changed record count or lost common availability")
 	}
 
 	requireErrorKind(t, session.SetTimeZone("missing", "UTC"), NotFound)
 	requireErrorKind(t, session.SubmitAvailability("c", "Invalid/Zone", availability), InvalidInput)
-	if session.ParticipantCount() != 2 {
+	if session.SubmissionCount() != 2 {
 		t.Fatal("invalid submission created a record")
 	}
 }
@@ -333,7 +281,7 @@ func TestAvailabilityContains(t *testing.T) {
 	}
 }
 
-func TestReconstituteSessionRejectsInvalidParticipants(t *testing.T) {
+func TestReconstituteSessionRejectsInvalidSubmissions(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	r, err := NewTimeRange(start, start.Add(time.Hour))
 	if err != nil {
@@ -347,11 +295,11 @@ func TestReconstituteSessionRejectsInvalidParticipants(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, participant := range []Participant{
+	for _, submission := range []AvailabilitySubmission{
 		{},
 		{
 			userID:       "user",
-			timeZone:     "UTC",
+			timeZone:     "Invalid/Zone",
 			availability: availability,
 		},
 	} {
@@ -361,8 +309,8 @@ func TestReconstituteSessionRejectsInvalidParticipants(t *testing.T) {
 			Title:     "Meeting",
 			CreatorID: "creator",
 			Status:    SessionOpen,
-			Participants: []Participant{
-				participant,
+			Submissions: []AvailabilitySubmission{
+				submission,
 			},
 		})
 
@@ -394,10 +342,10 @@ func TestDomainErrorKinds(t *testing.T) {
 	})
 	requireErrorKind(t, err, InvalidInput)
 
-	_, err = NewParticipant("", "UTC")
+	_, err = NewAvailabilitySubmission("", "UTC", Availability{})
 	requireErrorKind(t, err, InvalidInput)
 
-	_, err = NewParticipant("user", "Invalid/TimeZone")
+	_, err = NewAvailabilitySubmission("user", "Invalid/TimeZone", Availability{})
 	requireErrorKind(t, err, InvalidInput)
 
 	if errors.Unwrap(err) == nil {
@@ -455,11 +403,10 @@ func TestReconstituteSession(t *testing.T) {
 	start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	confirmed, _ := NewTimeRange(start, start.Add(time.Hour))
 	availability, _ := NewAvailability([]TimeRange{confirmed})
-	participant, err := ReconstituteParticipant(ParticipantState{
+	submission, err := ReconstituteAvailabilitySubmission(AvailabilitySubmissionState{
 		UserID:       "submitter",
 		TimeZone:     "Asia/Seoul",
 		Availability: availability,
-		Submitted:    true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -468,12 +415,12 @@ func TestReconstituteSession(t *testing.T) {
 	for _, status := range []SessionStatus{SessionOpen, SessionConfirmed} {
 		t.Run(string(status), func(t *testing.T) {
 			state := SessionState{
-				ID:           "session",
-				GroupID:      "group",
-				CreatorID:    "creator",
-				Title:        "Meeting",
-				Status:       status,
-				Participants: []Participant{participant},
+				ID:          "session",
+				GroupID:     "group",
+				CreatorID:   "creator",
+				Title:       "Meeting",
+				Status:      status,
+				Submissions: []AvailabilitySubmission{submission},
 			}
 			if status == SessionConfirmed {
 				r := confirmed
@@ -487,19 +434,19 @@ func TestReconstituteSession(t *testing.T) {
 
 			if session.ID() != state.ID || session.GroupID() != state.GroupID ||
 				session.CreatorID() != state.CreatorID || session.Title() != state.Title ||
-				session.Status() != status || session.ParticipantCount() != 1 {
+				session.Status() != status || session.SubmissionCount() != 1 {
 				t.Fatal("reconstitution changed structural state")
 			}
 
-			if _, ok := session.FindParticipantByID("creator"); ok {
+			if _, ok := session.FindSubmissionByUserID("creator"); ok {
 				t.Fatal("reconstitution added creator availability")
 			}
 
-			state.Participants[0] = Participant{}
+			state.Submissions[0] = AvailabilitySubmission{}
 			if state.Confirmed != nil {
 				*state.Confirmed = TimeRange{}
 			}
-			if len(session.Participants()) != 1 || session.Participants()[0].UserID() != "submitter" {
+			if session.SubmissionCount() != 1 || session.Submissions()[0].UserID() != "submitter" {
 				t.Fatal("input mutation changed session records")
 			}
 
@@ -518,7 +465,8 @@ func TestReconstituteSession(t *testing.T) {
 func TestReconstituteSessionRejectsInvalidStructure(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	confirmed, _ := NewTimeRange(start, start.Add(time.Hour))
-	participant, _ := NewParticipant("user", "UTC")
+	availability, _ := NewAvailability([]TimeRange{confirmed})
+	submission, _ := NewAvailabilitySubmission("user", "UTC", availability)
 
 	for _, tc := range []struct {
 		name   string
@@ -538,7 +486,7 @@ func TestReconstituteSessionRejectsInvalidStructure(t *testing.T) {
 			s.Status = SessionConfirmed
 			s.Confirmed = &TimeRange{}
 		}},
-		{"duplicate records", func(s *SessionState) { s.Participants = []Participant{participant, participant} }},
+		{"duplicate records", func(s *SessionState) { s.Submissions = []AvailabilitySubmission{submission, submission} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := SessionState{
@@ -571,7 +519,7 @@ func TestReconstituteSessionWithoutAvailability(t *testing.T) {
 		}
 
 		session, err := ReconstituteSession(state)
-		if err != nil || session.GroupID() != "group" || session.ParticipantCount() != 0 {
+		if err != nil || session.GroupID() != "group" || session.SubmissionCount() != 0 {
 			t.Fatalf("restore without submissions: %v, %v", session, err)
 		}
 	}
@@ -612,9 +560,9 @@ func TestSessionStoresPastAvailability(t *testing.T) {
 				if err := session.SubmitAvailability(userID, "Asia/Seoul", availability); err != nil {
 					t.Fatal(err)
 				}
-				stored, ok := session.FindParticipantByID(userID)
-				got, submitted := stored.Availability()
-				if !ok || !submitted || stored.TimeZone() != "Asia/Seoul" || len(got.Ranges()) != len(availability.Ranges()) {
+				stored, ok := session.FindSubmissionByUserID(userID)
+				got := stored.Availability()
+				if !ok || stored.TimeZone() != "Asia/Seoul" || len(got.Ranges()) != len(availability.Ranges()) {
 					t.Fatal("complete submission was not stored")
 				}
 				for i, r := range got.Ranges() {
@@ -656,9 +604,185 @@ func TestSessionSchedulingExcludesStoredPastAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stored, _ := session.FindParticipantByID("user")
-	got, _ := stored.Availability()
+	stored, _ := session.FindSubmissionByUserID("user")
+	got := stored.Availability()
 	if len(got.Ranges()) != 2 || got.Ranges()[0] != past || got.Ranges()[1] != ongoing {
 		t.Fatal("scheduling removed past time from the stored submission")
+	}
+}
+
+func TestAvailabilitySubmissionValidation(t *testing.T) {
+	start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	r, _ := NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := NewAvailability([]TimeRange{r})
+
+	for _, tc := range []struct {
+		name         string
+		userID       string
+		timeZone     string
+		availability Availability
+		valid        bool
+		wantCause    bool
+	}{
+		{name: "past submission", userID: "user", timeZone: "America/Toronto", availability: availability, valid: true},
+		{name: "UTC", userID: "user", timeZone: "UTC", availability: availability, valid: true},
+		{name: "empty user", timeZone: "UTC", availability: availability},
+		{name: "blank user", userID: " \t", timeZone: "UTC", availability: availability},
+		{name: "empty zone", userID: "user", availability: availability},
+		{name: "server local zone", userID: "user", timeZone: "Local", availability: availability},
+		{name: "unknown zone", userID: "user", timeZone: "Invalid/Zone", availability: availability, wantCause: true},
+		{name: "blank zone", userID: "user", timeZone: " ", availability: availability, wantCause: true},
+		{name: "empty availability", userID: "user", timeZone: "UTC"},
+		{name: "invalid range", userID: "user", timeZone: "UTC", availability: Availability{ranges: []TimeRange{{}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := AvailabilitySubmissionState{
+				UserID:       tc.userID,
+				TimeZone:     tc.timeZone,
+				Availability: tc.availability,
+			}
+			for _, constructor := range []struct {
+				name string
+				call func() (AvailabilitySubmission, error)
+			}{
+				{"create", func() (AvailabilitySubmission, error) {
+					return NewAvailabilitySubmission(state.UserID, state.TimeZone, state.Availability)
+				}},
+				{"restore", func() (AvailabilitySubmission, error) {
+					return ReconstituteAvailabilitySubmission(state)
+				}},
+			} {
+				t.Run(constructor.name, func(t *testing.T) {
+					submission, err := constructor.call()
+					if !tc.valid {
+						requireErrorKind(t, err, InvalidInput)
+						if tc.wantCause && errors.Unwrap(err) == nil {
+							t.Fatal("time zone lookup cause was lost")
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if submission.UserID() != tc.userID || submission.TimeZone() != tc.timeZone ||
+						len(submission.Availability().Ranges()) != 1 || submission.Availability().Ranges()[0] != r {
+						t.Fatal("creation or restoration changed submission data")
+					}
+				})
+			}
+
+			// Session restoration also validates supplied submission values.
+			_, err := ReconstituteSession(SessionState{
+				ID:        "session",
+				GroupID:   "group",
+				CreatorID: "creator",
+				Title:     "Meeting",
+				Status:    SessionOpen,
+				Submissions: []AvailabilitySubmission{{
+					userID:       tc.userID,
+					timeZone:     tc.timeZone,
+					availability: tc.availability,
+				}},
+			})
+			if tc.valid {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				requireErrorKind(t, err, InvalidInput)
+			}
+		})
+	}
+}
+
+func TestSessionSubmissionReplacementAndRemoval(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	session, err := NewSession("session", "group", "Meeting", "creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wideRange, _ := NewTimeRange(now, now.Add(3*time.Hour))
+	narrowRange, _ := NewTimeRange(now.Add(time.Hour), now.Add(2*time.Hour))
+	wide, _ := NewAvailability([]TimeRange{wideRange})
+	narrow, _ := NewAvailability([]TimeRange{narrowRange})
+	if err := session.RemoveAvailability("missing"); err != nil {
+		t.Fatal(err)
+	}
+	if !session.CommonAvailability(now).IsEmpty() {
+		t.Fatal("session without submissions has common availability")
+	}
+
+	if err := session.SubmitAvailability("user", "UTC", wide); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SubmitAvailability("user", "Asia/Seoul", narrow); err != nil {
+		t.Fatal(err)
+	}
+	submission, ok := session.FindSubmissionByUserID("user")
+	if !ok || session.SubmissionCount() != 1 || submission.TimeZone() != "Asia/Seoul" ||
+		submission.Availability().Ranges()[0] != narrowRange {
+		t.Fatal("resubmission did not replace the entire record")
+	}
+
+	for _, zone := range []string{"UTC", "Invalid/Zone"} {
+		requireErrorKind(t, session.SubmitAvailability("user", zone, Availability{}), InvalidInput)
+	}
+	requireErrorKind(t, session.SubmitAvailability("user", "Invalid/Zone", wide), InvalidInput)
+	stored, _ := session.FindSubmissionByUserID("user")
+	if stored.TimeZone() != "Asia/Seoul" || stored.Availability().Ranges()[0] != narrowRange {
+		t.Fatal("invalid replacement changed the original submission")
+	}
+
+	if err := session.SubmitAvailability("other", "UTC", wide); err != nil {
+		t.Fatal(err)
+	}
+	if !session.CommonAvailability(now).Contains(narrowRange) || session.CommonAvailability(now).Contains(wideRange) {
+		t.Fatal("intersection did not include every submission")
+	}
+	if err := session.RemoveAvailability("user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := session.FindSubmissionByUserID("user"); ok {
+		t.Fatal("withdrawal retained the user's record")
+	}
+	if !session.CommonAvailability(now).Contains(wideRange) {
+		t.Fatal("removed submission still restricted common availability")
+	}
+	if err := session.RemoveAvailability("user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.RemoveAvailability("other"); err != nil {
+		t.Fatal(err)
+	}
+	if session.SubmissionCount() != 0 || session.Status() != SessionOpen || !session.CommonAvailability(now).IsEmpty() {
+		t.Fatal("removing the last submission changed the lifecycle or retained availability")
+	}
+
+	if err := session.SubmitAvailability("user", "America/Toronto", wide); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SetTimeZone("user", "UTC"); err != nil {
+		t.Fatal(err)
+	}
+	submissions := session.Submissions()
+	ranges := submissions[0].Availability().Ranges()
+	submissions[0] = AvailabilitySubmission{}
+	ranges[0] = TimeRange{}
+	stored, _ = session.FindSubmissionByUserID("user")
+	if stored.TimeZone() != "UTC" || stored.Availability().Ranges()[0] != wideRange {
+		t.Fatal("time zone update or returned-value mutation changed stored instants")
+	}
+
+	if err := session.Confirm(wideRange, now); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorKind(t, session.RemoveAvailability("user"), InvalidState)
+	requireErrorKind(t, session.RemoveAvailability("missing"), InvalidState)
+	requireErrorKind(t, session.SubmitAvailability("user", "Asia/Seoul", narrow), InvalidState)
+	requireErrorKind(t, session.SetTimeZone("user", "Asia/Seoul"), InvalidState)
+	stored, _ = session.FindSubmissionByUserID("user")
+	if stored.TimeZone() != "UTC" || stored.Availability().Ranges()[0] != wideRange {
+		t.Fatal("failed changes modified confirmed availability")
 	}
 }

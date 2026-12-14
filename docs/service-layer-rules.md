@@ -15,7 +15,7 @@ Domain and Application code reside in `internal/scheduling`, separated by respon
 - Domain files: Session, Availability submissions, time ranges, and their business rules.
 - Tests: domain invariants and application behavior, with separate repository contract coverage.
 
-The earlier Participant model must not imply a Session membership roster. Submission records represent a user's Availability and time zone; members without submissions remain authorized through their Group membership.
+`AvailabilitySubmission` represents a user's complete nonempty Availability and time zone. Record existence indicates submission; there is no domain submission-status flag or Session membership roster. Members without submissions remain authorized through their Group membership.
 
 ## 2. Responsibilities and Dependencies
 
@@ -106,7 +106,7 @@ Conceptual DTOs include:
 - Session creation result: unique Session ID and any required Group context.
 - Session details: Session ID, Group ID, creator ID, title, status, submissions, and confirmed range when present.
 - Group Session summaries: the Open Session, if any, and all Confirmed Sessions, including historical ones.
-- Individual Availability: submission presence, its time zone when present, and the complete stored ranges, including past ranges.
+- Individual Availability: an optional submission DTO containing User ID, time zone, and complete stored ranges, including past ranges. `nil` represents no submission.
 - Common Availability: submission count or equivalent presence information, whether unfiltered current common Availability exists, and duration-filtered ranges.
 
 No DTO may require a complete Group roster, total membership count, or enumeration of all unsubmitted users. The service can identify existing submitters and determine whether the requester has submitted, but it does not maintain membership records for users without submissions.
@@ -359,7 +359,7 @@ Implementation work must replace superseded behavior rather than preserve incomp
 - Remove roster-based requirements to enumerate unsubmitted users.
 - Update persistence mappings and migrations as needed to represent the revised model and deletion semantics.
 
-Expose read-only accessors for Group identity, submissions, and confirmed time as needed for DTO construction. Returned collections must not expose mutable internal state. Do not require a `Participants()` roster accessor to authorize or enumerate Group membership.
+Expose read-only accessors for Group identity, submissions, and confirmed time as needed for DTO construction. Returned collections must not expose mutable internal state. Use `Session.Submissions()` and `FindSubmissionByUserID()` for existing submissions; neither enumerates Group membership. Domain creation and reconstitution enforce identical submission validation. `RemoveAvailability()` removes a complete submission while Open, with a nonexistent submission treated as a no-op.
 
 Keep UTC normalization, half-open interval semantics, range normalization, shared error handling, domain encapsulation, and infrastructure independence. Update affected tests to reflect the revised rules rather than retaining old lifecycle or submitted-empty expectations.
 

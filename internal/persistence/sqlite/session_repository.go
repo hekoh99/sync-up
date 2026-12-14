@@ -168,8 +168,8 @@ func (r *Repository) Create(ctx context.Context, session *scheduling.Session) er
 			return repoError(scheduling.Internal, "sqlite.Create", "save session", err)
 		}
 
-		if err := insertParticipants(tx, session); err != nil {
-			return repoError(scheduling.Internal, "sqlite.Create", "save participants", err)
+		if err := insertSubmissions(tx, session); err != nil {
+			return repoError(scheduling.Internal, "sqlite.Create", "save submissions", err)
 		}
 
 		return nil
@@ -253,12 +253,12 @@ func (r *Repository) Update(ctx context.Context, id string, change func(*schedul
 			return repoError(scheduling.Internal, "sqlite.Update", "save session", err)
 		}
 
-		if err := tx.Where("session_id = ?", id).Delete(&participantModel{}).Error; err != nil {
-			return repoError(scheduling.Internal, "sqlite.Update", "replace participants", err)
+		if err := tx.Where("session_id = ?", id).Delete(&availabilitySubmissionModel{}).Error; err != nil {
+			return repoError(scheduling.Internal, "sqlite.Update", "replace submissions", err)
 		}
 
-		if err := insertParticipants(tx, session); err != nil {
-			return repoError(scheduling.Internal, "sqlite.Update", "save participants", err)
+		if err := insertSubmissions(tx, session); err != nil {
+			return repoError(scheduling.Internal, "sqlite.Update", "save submissions", err)
 		}
 
 		return nil
@@ -278,8 +278,8 @@ func validateTimestamps(session *scheduling.Session) error {
 		}
 	}
 
-	for _, participant := range session.Participants() {
-		availability, _ := participant.Availability()
+	for _, submission := range session.Submissions() {
+		availability := submission.Availability()
 
 		for _, r := range availability.Ranges() {
 			if !valid(r.Start()) || !valid(r.End()) {
