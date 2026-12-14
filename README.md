@@ -20,12 +20,16 @@ the development instructions below describe the current project setup.
 Session identity and lifecycle now use Groups and irreversible confirmation.
 Availability uses nonempty `AvailabilitySubmission` records; a record exists
 only after submission and can be withdrawn while the Session is Open.
-Application withdrawal and Group departure use cases, one Open Session per
-Group enforcement, and Session deletion remain follow-up work.
+The repository enforces one Open Session per Group, retrieves the current Open
+Session, and permanently deletes Sessions with their submissions. Application
+withdrawal, Group departure, and Session deletion use cases remain follow-up work.
 
 SQLite stores availability submissions and their ranges in separate tables.
 A submission row exists only for submitted availability; there is no membership
-roster or submission-status column. Aggregate writes remain atomic.
+roster or submission-status column. Aggregate writes and deletion remain atomic.
+A database unique index enforces the Open Session limit across concurrent writers.
+A missing Session returns `NotFound` on update or deletion; updates never recreate
+deleted Sessions. Session IDs must be globally unique and never reused.
 
 ## Development
 

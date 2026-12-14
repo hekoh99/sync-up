@@ -11,6 +11,7 @@ CREATE TABLE sessions (
 );
 
 CREATE INDEX sessions_group_id ON sessions (group_id, id);
+CREATE UNIQUE INDEX sessions_one_open_per_group ON sessions (group_id) WHERE status = 'open';
 
 CREATE TABLE availability_submissions (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

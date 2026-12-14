@@ -59,7 +59,11 @@ The persistence abstraction must support:
 
 Finding Sessions by submission identity or former Session participation cannot replace Group-scoped retrieval. A member may access every Session in their Group without having submitted Availability.
 
-Exact interface signatures and concurrency mechanisms remain implementation decisions. The Application layer must not depend on database-specific transactions, schemas, queries, or locking primitives. Every persistence implementation, including an in-memory repository, must satisfy the same guarantees.
+`SessionRepository.FindOpenByGroup` returns an isolated Open Session snapshot or `(nil, nil)` when none exists. `Delete` permanently removes a specific Session and its submissions atomically; a missing ID returns `NotFound`. Concurrent deletion and modification behave as a valid sequential execution: updates committed first are deleted with the Session, while updates executing after deletion return `NotFound` without invoking their callback. Updates never insert or recreate missing Sessions. Callers must generate globally unique Session IDs and never reuse deleted IDs.
+
+The SQLite implementation enforces one Open Session per Group with a partial unique index, including creation and updates from separate connections. Duplicate Session IDs and Open Session uniqueness violations return `Conflict`. Confirmed Sessions have no Group-level count limit.
+
+Other exact interface signatures and concurrency mechanisms remain implementation decisions. The Application layer must not depend on database-specific transactions, schemas, queries, or locking primitives. Every persistence implementation, including an in-memory repository, must satisfy the same guarantees.
 
 ## 3. Identity and Access Control
 

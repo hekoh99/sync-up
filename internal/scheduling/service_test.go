@@ -41,6 +41,10 @@ func (r *serviceTestRepository) Create(ctx context.Context, session *Session) er
 		return newError(Conflict, "repository.Create", "duplicate ID")
 	}
 
+	if err := r.checkOpenSession(session); err != nil {
+		return err
+	}
+
 	r.sessions[session.ID()] = copyTestSession(session)
 
 	return nil
@@ -89,6 +93,50 @@ func (r *serviceTestRepository) FindByGroup(ctx context.Context, groupID string)
 	return sessions, nil
 }
 
+func (r *serviceTestRepository) FindOpenByGroup(ctx context.Context, groupID string) (*Session, error) {
+	sessions, err := r.FindByGroup(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	for _, session := range sessions {
+		if session.Status() == SessionOpen {
+			return session, nil
+		}
+	}
+	return nil, nil
+}
+
+func (r *serviceTestRepository) Delete(ctx context.Context, id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.failure != nil {
+		return r.failure
+	}
+	if _, ok := r.sessions[id]; !ok {
+		return newError(NotFound, "repository.Delete", "session not found")
+	}
+
+	delete(r.sessions, id)
+	return nil
+}
+
+// The caller holds r.mu while checking and persisting the candidate.
+func (r *serviceTestRepository) checkOpenSession(candidate *Session) error {
+	if candidate.Status() != SessionOpen {
+		return nil
+	}
+	for _, session := range r.sessions {
+		if session.ID() != candidate.ID() && session.GroupID() == candidate.GroupID() && session.Status() == SessionOpen {
+			return newError(Conflict, "repository", "group already has an open session")
+		}
+	}
+	return nil
+}
+
 func (r *serviceTestRepository) Update(ctx context.Context, id string, change func(*Session) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -109,6 +157,13 @@ func (r *serviceTestRepository) Update(ctx context.Context, id string, change fu
 
 	if r.failure != nil {
 		return r.failure
+	}
+
+	if updated.ID() != id || updated.GroupID() != current.GroupID() {
+		return newError(InvalidInput, "repository.Update", "session ID and group ID cannot change")
+	}
+	if err := r.checkOpenSession(updated); err != nil {
+		return err
 	}
 
 	r.sessions[id] = updated
@@ -719,9 +774,8 @@ func TestGetGroupSessionsRejectsMultipleOpenSessions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := repository.Create(ctx, session); err != nil {
-			t.Fatal(err)
-		}
+		// Deliberately bypass the repository invariant to exercise defensive query handling.
+		repository.sessions[id] = session
 	}
 
 	result, err := service.GetGroupSessions(ctx, "group")
@@ -773,5 +827,52 @@ func TestSubmitAvailabilityRetryDoesNotUseClock(t *testing.T) {
 	got := submission.Availability()
 	if clockCalls != 0 || submission.TimeZone() != "Asia/Seoul" || len(got.Ranges()) != 1 || got.Ranges()[0] != r {
 		t.Fatal("retry depended on the clock or lost the complete replacement submission")
+	}
+}
+
+func TestServiceRepositoryGroupOperations(t *testing.T) {
+	ctx := context.Background()
+	repository := &serviceTestRepository{sessions: make(map[string]*Session)}
+	open, err := repository.FindOpenByGroup(ctx, "group")
+	if err != nil || open != nil {
+		t.Fatalf("absent open session: %v, %v", open, err)
+	}
+	session, err := NewSession("old", "group", "Meeting", "creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	next, err := NewSession("new", "group", "Next", "creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireErrorKind(t, repository.Create(ctx, next), Conflict)
+	open, err = repository.FindOpenByGroup(ctx, "group")
+	if err != nil || open == nil || open.ID() != "old" {
+		t.Fatalf("current open session: %v, %v", open, err)
+	}
+	if err := open.SetTitle("Detached"); err != nil {
+		t.Fatal(err)
+	}
+	if repository.sessions["old"].Title() != "Meeting" {
+		t.Fatal("open session query exposed mutable state")
+	}
+	if err := repository.Delete(ctx, "old"); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorKind(t, repository.Delete(ctx, "old"), NotFound)
+	if err := repository.Create(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err = repository.Update(ctx, "old", func(session *Session) error {
+		called = true
+		return session.SetTitle("Stale")
+	})
+	requireErrorKind(t, err, NotFound)
+	if called || repository.sessions["new"].Title() != "Next" {
+		t.Fatal("stale update affected the replacement session")
 	}
 }

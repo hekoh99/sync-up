@@ -314,7 +314,7 @@ func TestTimestampPrecisionAndOrdering(t *testing.T) {
 	}
 
 	for i, start := range times {
-		session, err := scheduling.NewSession(fmt.Sprintf("id-%d", i), "group", "Meeting", "user")
+		session, err := scheduling.NewSession(fmt.Sprintf("id-%d", i), fmt.Sprintf("group-%d", i), "Meeting", "user")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -554,6 +554,7 @@ func TestBatchWritesAndReads(t *testing.T) {
 		t.Fatalf("batched creation: %v", err)
 	}
 
+	confirmedEnd := start.Add(time.Hour)
 	var sessionRows []sessionModel
 	var submissionRows []availabilitySubmissionModel
 	var rangeRows []availabilityRangeModel
@@ -561,11 +562,13 @@ func TestBatchWritesAndReads(t *testing.T) {
 	for i := 0; i < 405; i++ {
 		id := fmt.Sprintf("bulk-%03d", i)
 		sessionRows = append(sessionRows, sessionModel{
-			ID:        id,
-			GroupID:   "group",
-			CreatorID: "user",
-			Title:     "Meeting",
-			Status:    string(scheduling.SessionOpen),
+			ID:             id,
+			GroupID:        "group",
+			CreatorID:      "user",
+			Title:          "Meeting",
+			Status:         string(scheduling.SessionConfirmed),
+			ConfirmedStart: &start,
+			ConfirmedEnd:   &confirmedEnd,
 		})
 		submission, err := scheduling.NewAvailabilitySubmission("user", "UTC", availability)
 		if err != nil {

@@ -160,12 +160,7 @@ func (r *Repository) Create(ctx context.Context, session *scheduling.Session) er
 	return r.write(ctx, "sqlite.Create", func(tx *gorm.DB) error {
 		err := insertSession(tx, session)
 		if err != nil {
-			var sqliteErr sqlite3.Error
-			if errors.As(err, &sqliteErr) && (sqliteErr.ExtendedCode == sqlite3.ErrConstraintPrimaryKey || sqliteErr.ExtendedCode == sqlite3.ErrConstraintUnique) {
-				return repoError(scheduling.Conflict, "sqlite.Create", "session ID already exists", err)
-			}
-
-			return repoError(scheduling.Internal, "sqlite.Create", "save session", err)
+			return sessionWriteError("sqlite.Create", err)
 		}
 
 		if err := insertSubmissions(tx, session); err != nil {
@@ -216,6 +211,43 @@ func (r *Repository) FindByGroup(ctx context.Context, groupID string) ([]*schedu
 	return sessions, nil
 }
 
+func (r *Repository) FindOpenByGroup(ctx context.Context, groupID string) (*scheduling.Session, error) {
+	var session *scheduling.Session
+
+	err := r.readORM.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row sessionModel
+		err := tx.Where("group_id = ? AND status = ?", groupID, scheduling.SessionOpen).Take(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		session, err = loadSession(tx, row.ID)
+		return err
+	})
+	if err != nil {
+		return nil, readError("sqlite.FindOpenByGroup", err)
+	}
+
+	return session, nil
+}
+
+func (r *Repository) Delete(ctx context.Context, id string) error {
+	return r.write(ctx, "sqlite.Delete", func(tx *gorm.DB) error {
+		result := tx.Where("id = ?", id).Delete(&sessionModel{})
+		if result.Error != nil {
+			return repoError(scheduling.Internal, "sqlite.Delete", "delete session", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return repoError(scheduling.NotFound, "sqlite.Delete", "session not found", nil)
+		}
+
+		return nil
+	})
+}
+
 func (r *Repository) Update(ctx context.Context, id string, change func(*scheduling.Session) error) error {
 	if change == nil {
 		return repoError(scheduling.InvalidInput, "sqlite.Update", "callback is required", nil)
@@ -250,7 +282,7 @@ func (r *Repository) Update(ctx context.Context, id string, change func(*schedul
 		}
 
 		if err := updateSession(tx, session, columns); err != nil {
-			return repoError(scheduling.Internal, "sqlite.Update", "save session", err)
+			return sessionWriteError("sqlite.Update", err)
 		}
 
 		if err := tx.Where("session_id = ?", id).Delete(&availabilitySubmissionModel{}).Error; err != nil {
@@ -311,6 +343,29 @@ func readError(op string, err error) error {
 	}
 
 	return repoError(scheduling.Internal, op, "read session", err)
+}
+
+func sessionWriteError(op string, err error) error {
+	var sqliteErr sqlite3.Error
+
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.ExtendedCode {
+		case sqlite3.ErrConstraintPrimaryKey:
+			return repoError(
+				scheduling.Conflict, op,
+				"session ID already exists", err,
+			)
+		case sqlite3.ErrConstraintUnique:
+			return repoError(
+				scheduling.Conflict, op,
+				"group already has an open session", err,
+			)
+		}
+	}
+
+	return repoError(
+		scheduling.Internal, op, "save session", err,
+	)
 }
 
 func repoError(kind scheduling.ErrorKind, op, message string, cause error) error {
