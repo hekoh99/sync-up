@@ -13,6 +13,8 @@ type AvailabilitySubmission struct {
 	availability Availability
 }
 
+// NewAvailabilitySubmission 는 비어있지 않은 availability를 가진 새로운 AvailabilitySubmission을 생성
+// Range validity and normalization are enforced by NewAvailability.
 func NewAvailabilitySubmission(userID, timeZone string, availability Availability) (AvailabilitySubmission, error) {
 	submission := AvailabilitySubmission{
 		userID:       userID,

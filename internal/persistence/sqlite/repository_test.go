@@ -1027,3 +1027,29 @@ func TestSubmissionForeignKeysAndCascades(t *testing.T) {
 		})
 	}
 }
+
+func TestReconstitutionRejectsInvalidStoredRanges(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		end  time.Time
+	}{
+		{name: "empty interval", end: start},
+		{name: "reversed interval", end: start.Add(-time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := reconstituteSession(
+				sessionModel{
+					ID:        "session",
+					GroupID:   "group",
+					CreatorID: "creator",
+					Title:     "Meeting",
+					Status:    string(scheduling.SessionOpen),
+				},
+				[]availabilitySubmissionModel{{SessionID: "session", UserID: "user", TimeZone: "UTC"}},
+				[]availabilityRangeModel{{SessionID: "session", UserID: "user", Start: start, End: tc.end}},
+			)
+			requireKind(t, err, scheduling.InvalidInput)
+		})
+	}
+}

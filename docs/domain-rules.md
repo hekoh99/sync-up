@@ -84,7 +84,8 @@ There is no independent Session membership or join/leave operation. A submission
 - Stored ranges are not automatically deleted when they become past ranges. Past portions are excluded from common Availability calculations and confirmation eligibility.
 - A submission containing only past ranges still exists and contributes to the intersection, even though it has no current or future Availability.
 - Empty query or intersection results are valid; they are distinct from an invalid empty submission.
-- Creation and reconstitution validate the same submission invariants, including nonempty ranges, valid time ranges, nonblank User ID, and a valid IANA time zone. The server-dependent `Local` zone is invalid.
+- `TimeRange` and `NewAvailability` own interval validation and range normalization. Availability internals are private; submission creation and reconstitution accept an already valid `Availability` value rather than revalidating its ranges.
+- Creation and reconstitution validate the same submission invariants: nonempty Availability, nonblank User ID, and a valid IANA time zone. The server-dependent `Local` zone is invalid. Persistence must reconstruct stored ranges through `NewTimeRange` and `NewAvailability` before restoring a submission.
 - Session reconstitution rejects invalid submissions and duplicate submission User IDs. Read accessors return submission values without exposing the internal map or mutable ranges.
 - Availability is stored as selected UTC instants rather than an indefinitely generated collection of future slots.
 

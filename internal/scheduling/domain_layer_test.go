@@ -47,8 +47,23 @@ func TestAvailabilityEmptyAndInvalid(t *testing.T) {
 	if len((Availability{}).Ranges()) != 0 {
 		t.Fatal("zero availability must be empty")
 	}
-	if _, err := NewAvailability([]TimeRange{{}}); err == nil {
-		t.Fatal("expected error for zero-value time range")
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	valid, err := NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		ranges []TimeRange
+	}{
+		{name: "zero range", ranges: []TimeRange{{}}},
+		{name: "valid then zero", ranges: []TimeRange{valid, {}}},
+		{name: "zero then valid", ranges: []TimeRange{{}, valid}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewAvailability(tc.ranges)
+			requireErrorKind(t, err, InvalidInput)
+		})
 	}
 }
 
@@ -633,7 +648,6 @@ func TestAvailabilitySubmissionValidation(t *testing.T) {
 		{name: "unknown zone", userID: "user", timeZone: "Invalid/Zone", availability: availability, wantCause: true},
 		{name: "blank zone", userID: "user", timeZone: " ", availability: availability, wantCause: true},
 		{name: "empty availability", userID: "user", timeZone: "UTC"},
-		{name: "invalid range", userID: "user", timeZone: "UTC", availability: Availability{ranges: []TimeRange{{}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := AvailabilitySubmissionState{

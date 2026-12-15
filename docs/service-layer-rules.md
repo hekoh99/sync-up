@@ -101,6 +101,8 @@ Adapters interpret membership events and handle delivery, duplication, ordering,
 
 Application methods may accept primitive values and domain value objects such as `TimeRange` and `Availability`. Stateful entities must not substitute for retrieving current authoritative state.
 
+Constructors own value-object invariants: `NewTimeRange` validates interval bounds, and `NewAvailability` rejects invalid ranges and normalizes the collection. Submission creation and reconstitution validate user identity, IANA time zone, and nonempty Availability without repeating range validation. Persistence must rebuild value objects through their constructors before restoring submissions.
+
 Submission input includes a valid IANA time zone. Session creation does not require a time zone. Local-time interpretation, including ambiguous or nonexistent times during daylight saving transitions, belongs to adapters before values enter application use cases.
 
 Structured results use application DTOs rather than exposing domain aggregates. DTOs must be independent of transport and display formats and must not expose mutable references to stored state.
