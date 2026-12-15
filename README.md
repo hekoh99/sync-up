@@ -1,46 +1,44 @@
-# Sync Up
+# SyncUp
 
-SyncUp helps group chats find common meeting times across time zones. Each chat
-is a Group with at most one Open Session and any number of Confirmed Sessions.
-Current Group members have equal access without joining individual Sessions.
-Members submit nonempty Availability; any member may permanently confirm a
-current or future common time range or delete a Session.
+SyncUp helps group chats schedule meetings across time zones. Each chat is a
+Group with at most one Open Session and any number of Confirmed Sessions.
+Current Group members have equal permissions without joining individual
+Sessions. Members submit availability, and any current member can confirm a
+common time or permanently delete a Session.
+
+## Implementation Status
+
+The Domain, Application, and SQLite Repository layers are implemented and tested.
+They support Session creation and queries, availability submission and replacement,
+submission time zone changes, voluntary withdrawal, trusted member departure
+handling, irreversible confirmation, and permanent deletion. SQLite enforces one
+Open Session per Group and persists aggregate changes atomically.
+
+Messaging integration is pending: **Telegram first, followed by KakaoTalk**.
+The adapter packages are scaffolds, and `cmd/bot` currently prints a startup
+message rather than connecting to either platform. Adapters will authenticate
+users, verify current Group membership, interpret local-time input, present
+results, and validate membership-event freshness before calling the core.
+Platform-specific commands, calendars, conversation flows, and other UI/UX
+choices remain part of adapter design.
 
 ## Documentation
 
-- [Function specification](docs/function-specification-doc.md): authoritative business rules.
-- [Project guide](docs/project-guide.md): feature overview and development status.
-- [Domain rules](docs/domain-rules.md): target domain model and invariants.
-- [Application service specification](docs/service-layer-rules.md): use cases, access control, persistence contracts, and testing requirements.
+- [Function specification](docs/function-specification-doc.md): authoritative user-visible business policies.
+- [Domain rules](docs/domain-rules.md): implemented domain model, invariants, and validation boundaries.
+- [Application and repository specification](docs/service-layer-rules.md): implemented use cases, DTOs, persistence contracts, and adapter responsibilities.
 
-The design documents define the scheduling behavior and adapter boundaries.
-The core domain, application use cases, and SQLite persistence are implemented;
-messaging platform adapters remain under development.
-
-Session identity and lifecycle now use Groups and irreversible confirmation.
-Availability uses nonempty `AvailabilitySubmission` records; a record exists
-only after submission and can be withdrawn while the Session is Open.
-The repository enforces one Open Session per Group, retrieves the current Open
-Session, and permanently deletes Sessions with their submissions. The application
-provides Open Session retrieval, voluntary withdrawal, trusted member departure
-handling, and Group-scoped deletion. Adapters authenticate members and validate
-membership-event freshness before invoking these use cases.
-
-SQLite stores availability submissions and their ranges in separate tables.
-A submission row exists only for submitted availability; there is no membership
-roster or submission-status column. Aggregate writes and deletion remain atomic.
-A database unique index enforces the Open Session limit across concurrent writers.
-A missing Session returns `NotFound` on update or deletion; updates never recreate
-deleted Sessions. Session IDs must be globally unique and never reused.
+The function specification defines behavior. The Domain and Service documents
+explain how the core implements it; they do not introduce separate policies.
 
 ## Development
 
 Install the Go version specified in `go.mod`. From the project root:
 
 ```sh
-make run    # Run the bot
+make run    # Run the entry-point scaffold
 make build  # Build bin/sync-up
-make test   # Run tests
+make test   # Run all Go tests
 ```
 
 For automatic rebuilds and restarts, install [Air](https://github.com/air-verse/air)
@@ -55,12 +53,19 @@ Store local tokens and other secrets in environment variables or an ignored
 `.env` file. The application does not automatically load `.env` files.
 Use `make clean` to remove generated build artifacts.
 
-The SQLite repository is opened with `sqlite.Open(path)` and initializes its
-tables automatically. Close it when it is no longer needed. Use `:memory:` for
-an in-memory database. The SQLite driver uses CGO, so building requires a C
-compiler and CGO enabled.
+## SQLite Persistence
 
-SQLite stores timestamps in UTC using its native date-time format. Persisted
-timestamps must have a UTC year from 0000 through 9999. The schema is consolidated
-into a single initial migration for fresh databases. Databases created with older
-development schemas are unsupported; use a new database file.
+Open the repository with `sqlite.Open(path)` and close it when finished. Opening
+initializes the schema automatically; `:memory:` creates a private in-memory
+database. The SQLite driver requires a C compiler and CGO enabled.
+
+The schema stores Sessions, availability submissions, and their time ranges.
+There is no membership roster or submission-status column. A partial unique
+index enforces the Open Session limit across concurrent writers. Updates and
+deletion operate on a specific Session ID; updates never recreate missing
+Sessions. Callers must supply globally unique IDs and never reuse deleted IDs.
+
+Timestamps are stored in UTC using SQLite's native date-time format. Persisted
+timestamps must have a UTC year from 0000 through 9999. The application has not
+been deployed, and the schema uses one initial migration for fresh databases.
+Older development schemas are unsupported; use a new database file.

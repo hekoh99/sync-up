@@ -1,295 +1,245 @@
-# SyncUp — Revised Business Rules
+# SyncUp Function Specification
+
+This document is the authoritative source of user-visible scheduling policies.
+The Domain, Application, and Repository layers implement the core behavior.
+Messaging adapters are planned for Telegram first, followed by KakaoTalk;
+platform-specific interactions remain to be designed within these policies.
 
 ## 1. Group
 
 - A Group represents a chat room.
-- Every Session belongs to exactly one Group.
-- A Group may contain multiple Sessions but at most one Open Session at any given time.
-- There is no limit on the number of Confirmed Sessions.
-- Group membership is managed by the external messaging platform, not by SyncUp.
-- SyncUp does not maintain a separate membership roster.
+- Every Session belongs to exactly one Group, whose ID cannot change.
+- A Group may contain multiple Sessions but at most one Open Session at a time.
+- There is no limit on Confirmed Sessions.
+- The messaging platform manages membership. SyncUp keeps no separate membership roster.
 
 ## 2. Permissions
 
-All current Group members have equal permissions within their Group, regardless of whether they have submitted Availability.
+All current Group members have equal permissions, regardless of whether they
+have submitted Availability. Within their Group, a member may:
 
-A Group member may:
+- Create a Session and view all existing Sessions.
+- View Session details and individual and common Availability.
+- Submit, replace, withdraw, or change the time zone of their own Availability submission while the Session is Open.
+- Change an Open Session's title or confirm it.
+- Permanently delete an Open or Confirmed Session.
 
-- Create a Session.
-- View all Sessions belonging to the Group.
-- View individual and common Availability.
-- Submit, replace, or withdraw their own Availability.
-- Change the title of an Open Session.
-- Confirm an Open Session.
-- Delete a Session.
-
-Users cannot submit, modify, or withdraw Availability on behalf of another user.
-
-The Session creator has no special privileges.
-
-Access to Sessions belonging to another Group is prohibited.
+Members cannot submit, modify, or withdraw Availability on behalf of another
+user. Trusted Group departure processing is a separate system operation.
+The creator has no special privileges. Access to another Group's Sessions is
+prohibited. Adapters establish identity and current membership before invoking
+member-authorized operations.
 
 ## 3. Session
 
-A Session contains:
+A Session contains a unique ID, immutable Group ID, creator ID, nonblank title,
+status, Availability submissions, and a confirmed time range when applicable.
 
-- A unique Session ID.
-- Group ID.
-- Creator ID.
-- Title.
-- Status.
-- Availability submissions.
-- Confirmed time range, if applicable.
+| Status | Behavior |
+|---|---|
+| Open | Members may change the title, submit or change their own Availability and its time zone, withdraw Availability, confirm, or delete the Session. |
+| Confirmed | The title, Availability submissions, their time zones, and the confirmed range are immutable. Members may still read or delete the Session. |
 
-A Session has two possible states:
+- A newly created Session is Open and has no Availability submissions.
+- Creation requires no creator time zone and does not create a submission for the creator.
+- Creation is rejected if the Group already has an Open Session, including concurrent creation attempts.
+- Confirmation is irreversible. A Confirmed Session cannot be reopened.
+- Confirming or deleting the Open Session immediately allows a new Open Session in the Group.
+- Sessions never expire or get deleted automatically, including when no submissions remain or the meeting time has passed.
+- Passing the confirmed meeting time does not change Session status.
 
-- **Open:** Availability can be submitted, modified, or withdrawn, and the Session can be confirmed or deleted.
-- **Confirmed:** The Session has a finalized time range. Its title, Availability, and confirmed time range cannot be modified. It can still be deleted.
+## 4. Group Membership
 
-A newly created Session is Open.
+There are no Session-level join or leave operations. Current Group membership
+alone grants eligibility to interact with the Group's Sessions.
 
-Session creation is rejected if the Group already has an Open Session.
+A new Group member immediately becomes eligible to access existing Sessions.
+A departing member loses access, including to Confirmed Sessions. Processing a
+valid departure event removes that user's submission from the applicable Open
+Session; Confirmed Session submissions remain unchanged.
 
-Once a Session is confirmed, the Group may create a new Session immediately.
-
-Confirmation is irreversible. A Confirmed Session cannot return to the Open state.
-
-Sessions do not expire or get deleted automatically.
-
-## 4. Participation and Group Membership
-
-Explicit Session participation is not required.
-
-Every current Group member is automatically eligible to interact with Sessions belonging to that Group.
-
-There are no join or leave operations at the Session level.
-
-Creating a Session does not automatically create an Availability submission for its creator.
-
-A user's Availability record is created when the user first submits Availability.
-
-When a user joins a Group, they immediately become eligible to access its Sessions.
-
-When a user leaves a Group:
-
-- They lose access to the Group's Sessions.
-- Their Availability submission in the Group's Open Session is automatically removed upon processing the departure event.
-- Their Availability submissions in Confirmed Sessions remain unchanged.
-
-Rejoining a Group does not restore previously removed Availability.
+Rejoining does not restore previously removed Availability. A stale departure
+event must not remove a submission made after rejoining. Adapters are responsible
+for event freshness, duplication, ordering, and recovery before invoking trusted
+departure handling.
 
 ## 5. Availability
 
-Availability represents a collection of time ranges during which a user is available.
+Each submission contains a User ID, valid IANA time zone identifier, and one or
+more available time ranges. A user's record exists only after submission; its
+existence indicates that the user has submitted.
 
-Each Availability submission contains:
+- A user has at most one submission per Session.
+- Resubmission replaces the entire submission, including its supplied time zone and ranges.
+- Empty submissions are invalid. A user without a record is unsubmitted.
+- Submissions may be created, replaced, or removed only while the Session is Open.
+- There is no predefined scheduling date range or fixed time slot duration.
+- Each range has a start strictly before its end and represents a half-open interval `[start, end)`.
+- Storage and calculations use UTC.
+- Duplicate, overlapping, and adjacent ranges are normalized into sorted, non-overlapping ranges.
 
-- User ID.
-- Time zone.
-- One or more available time ranges.
+Past, ongoing, future, and **entirely past submissions are valid**, including
+replacement submissions. Stored ranges are not clipped, rejected because of
+their dates, or automatically pruned as time passes.
 
-A user may have at most one Availability submission per Session.
-
-Submitting Availability again replaces the user's previous submission in its entirety.
-
-Empty Availability submissions are not allowed.
-
-A user without an Availability submission is considered unsubmitted.
-
-Availability may only be submitted, modified, or removed while the Session is Open.
-
-There is no predefined scheduling date range.
-
-Time ranges must:
-
-- Have a start time strictly earlier than their end time.
-- Be represented as half-open intervals.
-- Be stored and calculated in UTC.
-
-Overlapping, adjacent, and duplicate time ranges are normalized into non-overlapping ranges.
-
-Previously stored time ranges are not automatically removed when they become past ranges.
-
-Past Availability ranges may be submitted and stored. Individual Availability queries return the complete stored submission; display filtering belongs to the adapter.
-
-Past portions of Availability are excluded from common Availability calculations and confirmation eligibility.
+Individual Availability queries and Session details return complete stored
+submissions, including past portions. Display filtering belongs to adapters.
+Only common Availability calculations and confirmation eligibility exclude past
+portions; querying them does not change stored data.
 
 ## 6. Availability Removal
 
-Availability may be removed in two circumstances:
-
 ### Voluntary Withdrawal
 
-- A Group member may withdraw their own Availability submission from an Open Session.
-- Withdrawal removes the entire submission, including its time zone and time ranges.
-- The user returns to the unsubmitted state.
-- The user retains all permissions associated with Group membership.
-- The user may submit Availability again while the Session remains Open.
+- A current Group member may withdraw their own entire submission from an Open Session.
+- Withdrawal removes the user's submission record, time zone, and all ranges.
+- The user becomes unsubmitted and retains all Group-based permissions.
+- The user may submit again while the Session remains Open.
+- Removing a nonexistent submission from an Open Session is a no-op.
+- Withdrawal from a Confirmed Session is rejected, even if the user has no submission.
+- A request targeting a missing Session fails rather than selecting another Session.
 
-### Automatic Removal on Group Departure
+### Group Departure
 
-- When a Group departure event is processed, the departing user's Availability submission is removed from the Group's Open Session.
-- Confirmed Sessions are unaffected.
-- If no applicable Open Session or Availability submission exists, no changes are made.
-- A stale departure event must not remove a submission made after the user has rejoined the Group.
+- Trusted departure handling looks up the Group's Open Session once and binds removal to that Session's unique ID.
+- If no Open Session or departing-user submission exists, no changes are made.
+- If that Session is confirmed or deleted before the authoritative update, departure handling becomes a no-op.
+- Confirmed Sessions remain unchanged, and processing never redirects removal to a replacement Open Session.
+- Stale events after rejoining must be rejected by the adapter before they can remove a new submission.
 
-### Common Rules
+Both paths use the same domain removal rule, with different authorization
+requirements. Removed submissions stop contributing to common Availability.
+Removing the last submission does not delete or close the Session.
 
-- Removing a nonexistent Availability submission is a no-op.
-- Availability removal is not permitted for Confirmed Sessions.
-- Removed Availability no longer contributes to common Availability calculations.
-- Removing Availability does not delete the Session, even if no submissions remain.
+## 7. Submission Time Zone
 
-Voluntary withdrawal and automatic removal share the same domain operation but have different authorization requirements.
+A time zone belongs to a user's Availability submission within a Session, not
+to Group membership or a global user profile. A user may use different zones in
+different Sessions. Zones must be valid IANA identifiers; an empty identifier
+or the server-dependent `Local` zone is invalid.
 
-## 7. Time Zone
+A current member may change the time zone of their own **existing submission in
+an Open Session**. This retains every selected UTC instant; it does not
+reinterpret existing selections as new instants. A time zone change does not
+create a submission or a time-zone-only record when Availability is absent.
 
-A time zone is stored per user's Availability submission within a Session.
-
-Time zones must be valid IANA time zone identifiers.
-
-A user may use different time zones in different Sessions.
-
-Time zones are used to interpret local time input and present time ranges in local time.
-
-Changing a time zone does not change the underlying UTC instants of previously selected time ranges.
-
-Session creation does not require the creator's time zone.
-
-Removing an Availability submission also removes its associated time zone.
+Resubmission supplies a complete replacement time zone and range collection.
+Removing a submission removes its time zone. Confirmed submission time zones
+cannot change. Adapters use time zones to interpret local input and present
+local output; presentation choices when no submission exists remain adapter concerns.
 
 ## 8. Common Availability
 
-Common Availability is calculated as the intersection of all existing Availability submissions within a Session.
+Common Availability is the intersection of **all existing submissions** in the
+Session. Users without submissions and users whose submissions were removed
+are excluded.
 
-Users who have not submitted Availability are excluded from the calculation.
+An entirely past submission still counts as submitted and participates in the
+intersection. Its lack of current or future Availability must not cause it to be
+ignored: it leaves no current common Availability, even if other users have
+future ranges.
 
-Users whose Availability submissions have been removed are also excluded.
-
-If no Availability has been submitted, there is no common Availability.
-
-If submitted Availability has no overlapping time ranges, there is no common Availability.
-
-Only current and future portions of common Availability are eligible for scheduling.
-
-The default minimum duration for common Availability queries is one hour.
-
-An explicitly specified minimum duration of zero disables duration filtering. Negative durations are invalid.
-
-The minimum duration filter affects query results only and does not impose a minimum confirmation duration.
+- No submissions means no common Availability.
+- Disjoint submissions also produce no common Availability.
+- Portions before the current instant are excluded. A range crossing that instant contributes only its remaining portion.
+- The default query minimum duration is one hour.
+- An explicit minimum of zero disables duration filtering; negative durations are invalid.
+- A range exactly equal to the requested minimum is included.
+- Query results distinguish no submissions, no current common Availability, and common Availability excluded only by the duration filter.
+- The indication that common Availability exists is evaluated after excluding past portions but before minimum-duration filtering. It can be true while the filtered range list is empty.
+- The query filter imposes no minimum confirmation duration.
 
 ## 9. Confirmation
 
-Any current Group member may confirm an Open Session.
+Any current Group member may confirm an Open Session without having submitted
+Availability, obtaining creator approval, obtaining other members' approval, or
+waiting for submissions from every Group member.
 
-The user performing confirmation does not need to have submitted Availability.
+Confirmation requires an Open Session and a valid selected range entirely
+contained within current or future common Availability. No common Availability
+means confirmation is rejected. Validation uses the latest persisted submissions
+and the current instant for the successful update, rather than a prior query result.
 
-Confirmation does not require:
-
-- Availability submissions from every Group member.
-- Approval from the Session creator.
-- Approval from other Group members.
-
-Confirmation requires:
-
-- An Open Session.
-- A valid selected time range.
-- A selected time range entirely contained within the current or future common Availability.
-
-Confirmation is not allowed when no common Availability exists.
-
-Successful confirmation stores the selected time range and changes the Session status to Confirmed.
-
-The Group may then create another Open Session.
+Success atomically stores the selected range and changes the status to Confirmed.
+The Group may then create another Open Session immediately. Confirmation cannot
+be revoked or edited, and the common-query minimum duration does not restrict it.
 
 ## 10. Deletion
 
-Any current Group member may delete a Session belonging to their Group.
+Any current Group member may permanently delete an Open or Confirmed Session in
+their Group, regardless of submission status or whether the meeting is upcoming,
+ongoing, or past.
 
-Both Open and Confirmed Sessions may be deleted, regardless of their scheduled dates.
-
-Deletion permanently removes the Session and its associated Availability submissions.
-
-Deletion is irreversible.
-
-Deleting an Open Session allows the Group to create a new Open Session.
-
-There is no separate Cancelled state.
+Deletion atomically removes the Session, its submissions, and all associated
+ranges. It is irreversible and creates no Cancelled state. Deleting the Open
+Session frees the Group to create another one. A deletion request for a missing
+or already deleted Session fails; it never targets a replacement Session.
 
 ## 11. Queries
 
 ### Group Sessions
 
-Return all existing Sessions belonging to the requested Group, including:
+Return all existing Sessions in the requested Group, independently of the
+requester's submission status or Session age. Return the optional Open Session
+separately from the Confirmed Session list. Deleted Sessions are excluded.
 
-- The current Open Session, if any.
-- Upcoming Confirmed Sessions.
-- Ongoing Confirmed Sessions.
-- Past Confirmed Sessions.
+Order Confirmed Sessions using one current instant for the query:
 
-Deleted Sessions are excluded.
+| Order | Category | Classification | Ordering within the category |
+|---|---|---|---|
+| 1 | Ongoing | `start <= now < end` | Start time ascending. |
+| 2 | Upcoming | `start > now` | Start time ascending. |
+| 3 | Past | `end <= now` | Start time descending, most recent first. |
 
-Results are not filtered by the requesting user's Availability submission status.
+Equal-start ties within a category use Session ID in ascending order. A meeting
+starting exactly now is ongoing; a meeting ending exactly now is past. These
+categories affect listing order only, not stored status or membership permissions.
 
 ### Current Open Session
 
-Return the Group's Open Session, if one exists.
+Return the Group's Open Session, if present. Absence is a valid result.
 
-The absence of an Open Session is a valid result.
+### Session Details and Individual Availability
 
-### Session Details
-
-Any current Group member may retrieve the details of a Session belonging to their Group, including its Availability submissions and confirmed time range.
-
-### Individual Availability
-
-A Group member may retrieve their own Availability submission for a Session.
-
-The absence of a submission is a valid result.
+Any current Group member may view Session details, including all stored
+submissions ordered by User ID ascending and the confirmed range when present.
+A member may also query their own submission; absence is valid. Both paths return
+complete stored ranges, including entirely past ranges, for Open and Confirmed
+Sessions.
 
 ### Common Availability
 
-Any current Group member may retrieve the common Availability of a Session belonging to their Group.
+Any current Group member may query common Availability in an Open or Confirmed
+Session under the temporal and duration policies in section 8.
 
 ## 12. Consistency and Concurrency
 
-The following guarantees must hold regardless of the persistence implementation:
+- A Group never has more than one Open Session, including under concurrent creation or modification.
+- Session changes and deletion are atomic. Failed operations leave no partial changes.
+- Concurrent changes to a Session have outcomes equivalent to a valid sequential execution.
+- Confirmation uses the latest persisted submissions. Availability cannot change or be removed after confirmation.
+- Same-user concurrent submissions follow last-successful-write-wins, determined by successful persistence order rather than request arrival or editing-screen age.
+- Writes preserve other users' submissions and unrelated Session changes.
+- Session IDs are globally unique and must never be reused, including after deletion.
+- Operations on an existing Session remain bound to its ID when the Group's Open Session changes.
+- An update after deletion fails without recreating the Session or affecting another one. An update committed before deletion is removed with that Session.
 
-- A Group must never have more than one Open Session.
-- Concurrent Session creation requests must not violate this constraint.
-- Session modifications must be atomic.
-- Concurrent modifications to the same Session must produce a result equivalent to a valid sequential execution.
-- Availability cannot be modified or removed after confirmation.
-- Confirmation must be validated against the latest persisted Availability.
-- Availability submission, replacement, removal, and confirmation must respect the Session's current persisted state.
-- Operations targeting a deleted Session must not affect another Session.
-- Failed operations must not leave partially persisted changes.
+## 13. Implemented Core and Pending Adapters
 
-Concurrent Availability submissions from the same user follow a last-successful-write-wins policy.
+The implemented Domain defines scheduling invariants, the Application coordinates
+use cases and enforces Group scope, and the Repository provides atomicity,
+isolated reads, deletion, and Open Session uniqueness. These layers remain
+independent of messaging platforms; domain and application code also remain
+independent of persistence technology.
 
-Operations targeting an existing Session must remain bound to that Session's unique ID, even when the Group's current Open Session changes.
+Messaging integration is planned in this order: **Telegram, then KakaoTalk**.
+Neither platform adapter is complete. Adapters must establish authenticated
+identity and current membership, prevent impersonation and cross-Group access,
+and validate membership-event freshness before invoking core use cases.
 
-## 13. Architectural Boundaries
-
-The Domain and Application layers remain independent of messaging platforms and persistence technologies.
-
-The external adapter is responsible for:
-
-- Establishing the requesting user's identity and Group membership.
-- Receiving and interpreting Group membership events.
-- Handling platform-specific event delivery, duplication, and ordering concerns.
-- Invoking the appropriate Application use case when a Group departure is detected.
-
-The Application layer is responsible for:
-
-- Enforcing Group-scoped Session access.
-- Coordinating use cases.
-- Distinguishing user-initiated Availability withdrawal from trusted Group departure events.
-
-The Domain layer defines the rules governing Availability removal without depending on the source of the request.
-
-The persistence implementation is responsible for enforcing atomicity, consistency, and Group-level Open Session uniqueness.
-
-Conversation state, display names, message formatting, and local time presentation are adapter concerns.
-
-Platform-specific membership event detection and recovery mechanisms are deferred until adapter implementation.
+Commands, callbacks, conversation state, display names, calendar or time input
+controls, daylight-saving ambiguity handling, local presentation and filtering,
+message formatting, notifications, and platform-specific membership event
+recovery remain adapter work. Their UI/UX design is unresolved; it must preserve
+the business policies above. Input controls and interaction flows do not change
+domain time-range semantics, Group permissions, or approval rules.
