@@ -5,11 +5,13 @@ import (
 	"time"
 )
 
-// Availability는 참가자의 사용 가능한 범위의 정규화된 컬렉션. 0은 가능한 시간이 없다는 뜻(미제출과 구분)
+// Availability is a normalized collection of valid time ranges.
+// Its zero value is a valid empty collection for calculations.
 type Availability struct {
 	ranges []TimeRange
 }
 
+// NewAvailability rejects invalid ranges and normalizes valid ones.
 func NewAvailability(ranges []TimeRange) (Availability, error) {
 	if len(ranges) == 0 {
 		return Availability{}, nil

@@ -98,3 +98,66 @@ func TestMigrationRollbackAndCompatibility(t *testing.T) {
 		t.Fatal("unknown applied migration accepted")
 	}
 }
+
+func TestInitializeCreatesSubmissionSchema(t *testing.T) {
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(t.TempDir(), "fresh.sqlite")+"?_foreign_keys=on&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if err := Initialize(db); err != nil {
+		t.Fatal(err)
+	}
+
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'availability_submissions', 'availability_ranges')").Scan(&count); err != nil || count != 3 {
+		t.Fatalf("submission schema tables: %d, %v", count, err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'participants'").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("obsolete membership table exists: %d, %v", count, err)
+	}
+
+	rows, err := db.Query("SELECT name FROM pragma_table_info('availability_submissions') ORDER BY cid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var columns []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		columns = append(columns, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"session_id", "user_id", "time_zone"}
+	if len(columns) != len(want) {
+		t.Fatalf("submission columns: %v", columns)
+	}
+	for i := range want {
+		if columns[i] != want[i] {
+			t.Fatalf("submission columns: %v", columns)
+		}
+	}
+
+	if _, err := db.Exec("INSERT INTO sessions (id, group_id, creator_id, title, status) VALUES ('session', 'group', 'creator', 'Meeting', 'open')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Initialize(db); err != nil {
+		t.Fatalf("reinitializing schema: %v", err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("initial migration count: %d, %v", count, err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM sessions WHERE id = 'session'").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("reinitializing changed data: %d, %v", count, err)
+	}
+}

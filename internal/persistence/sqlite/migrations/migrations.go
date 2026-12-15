@@ -96,7 +96,7 @@ func applyMigrations(db *sql.DB, migrations []migration) error {
 		}
 
 		if existingTables != 0 {
-			return fmt.Errorf("unversioned database is incompatible; recreate it or migrate its data explicitly")
+			return fmt.Errorf("unversioned database is incompatible; recreate it")
 		}
 
 		if _, err := tx.Exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL)"); err != nil {

@@ -10,6 +10,7 @@ import (
 
 type sessionModel struct {
 	ID             string `gorm:"primaryKey"`
+	GroupID        string
 	CreatorID      string
 	Title          string
 	Status         string
@@ -21,15 +22,14 @@ func (sessionModel) TableName() string {
 	return "sessions"
 }
 
-type participantModel struct {
+type availabilitySubmissionModel struct {
 	SessionID string `gorm:"primaryKey"`
 	UserID    string `gorm:"primaryKey"`
 	TimeZone  string
-	Submitted bool
 }
 
-func (participantModel) TableName() string {
-	return "participants"
+func (availabilitySubmissionModel) TableName() string {
+	return "availability_submissions"
 }
 
 type availabilityRangeModel struct {
@@ -43,16 +43,10 @@ func (availabilityRangeModel) TableName() string {
 	return "availability_ranges"
 }
 
-type participantRow struct {
-	id        string
-	zone      string
-	submitted bool
-	ranges    []scheduling.TimeRange
-}
-
 func sessionRecord(session *scheduling.Session) sessionModel {
 	row := sessionModel{
 		ID:        session.ID(),
+		GroupID:   session.GroupID(),
 		CreatorID: session.CreatorID(),
 		Title:     session.Title(),
 		Status:    string(session.Status()),
@@ -81,26 +75,26 @@ func updateSession(tx *gorm.DB, session *scheduling.Session, columns []string) e
 	return tx.Model(&sessionModel{}).Where("id = ?", row.ID).Select(columns).Updates(&row).Error
 }
 
-func insertParticipants(tx *gorm.DB, session *scheduling.Session) error {
-	participants := make([]participantModel, 0, session.ParticipantCount())
+func insertSubmissions(tx *gorm.DB, session *scheduling.Session) error {
+	submissions := session.Submissions()
+	rows := make([]availabilitySubmissionModel, 0, len(submissions))
 	var ranges []availabilityRangeModel
 
-	for _, participant := range session.Participants() {
-		row, entries := participantRecords(session.ID(), participant)
-		participants = append(participants, row)
+	for _, submission := range submissions {
+		row, entries := submissionRecords(session.ID(), submission)
+		rows = append(rows, row)
 		ranges = append(ranges, entries...)
 	}
 
-	return insertParticipantRecords(tx, participants, ranges)
+	return insertSubmissionRecords(tx, rows, ranges)
 }
 
-func participantRecords(sessionID string, participant scheduling.Participant) (participantModel, []availabilityRangeModel) {
-	availability, submitted := participant.Availability()
-	row := participantModel{
+func submissionRecords(sessionID string, submission scheduling.AvailabilitySubmission) (availabilitySubmissionModel, []availabilityRangeModel) {
+	availability := submission.Availability()
+	row := availabilitySubmissionModel{
 		SessionID: sessionID,
-		UserID:    participant.UserID(),
-		TimeZone:  participant.TimeZone(),
-		Submitted: submitted,
+		UserID:    submission.UserID(),
+		TimeZone:  submission.TimeZone(),
 	}
 
 	ranges := availability.Ranges()
@@ -109,7 +103,7 @@ func participantRecords(sessionID string, participant scheduling.Participant) (p
 	for _, r := range ranges {
 		entries = append(entries, availabilityRangeModel{
 			SessionID: sessionID,
-			UserID:    participant.UserID(),
+			UserID:    submission.UserID(),
 			Start:     r.Start().UTC(),
 			End:       r.End().UTC(),
 		})
@@ -118,9 +112,9 @@ func participantRecords(sessionID string, participant scheduling.Participant) (p
 	return row, entries
 }
 
-func insertParticipantRecords(tx *gorm.DB, participants []participantModel, ranges []availabilityRangeModel) error {
-	if len(participants) > 0 {
-		if err := tx.CreateInBatches(&participants, insertBatchSize).Error; err != nil {
+func insertSubmissionRecords(tx *gorm.DB, submissions []availabilitySubmissionModel, ranges []availabilityRangeModel) error {
+	if len(submissions) > 0 {
+		if err := tx.CreateInBatches(&submissions, insertBatchSize).Error; err != nil {
 			return err
 		}
 	}
@@ -163,14 +157,14 @@ func loadSessions(tx *gorm.DB, ids []string) ([]*scheduling.Session, error) {
 
 		batch := ids[offset:end]
 		var rows []sessionModel
-		var members []participantModel
+		var submissionRows []availabilitySubmissionModel
 		var ranges []availabilityRangeModel
 
 		if err := tx.Where("id IN ?", batch).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 
-		if err := tx.Where("session_id IN ?", batch).Order("user_id").Find(&members).Error; err != nil {
+		if err := tx.Where("session_id IN ?", batch).Order("user_id").Find(&submissionRows).Error; err != nil {
 			return nil, err
 		}
 
@@ -178,11 +172,11 @@ func loadSessions(tx *gorm.DB, ids []string) ([]*scheduling.Session, error) {
 			return nil, err
 		}
 
-		membersBySession := make(map[string][]participantModel)
+		submissionsBySession := make(map[string][]availabilitySubmissionModel)
 		rangesBySession := make(map[string][]availabilityRangeModel)
 
-		for _, member := range members {
-			membersBySession[member.SessionID] = append(membersBySession[member.SessionID], member)
+		for _, submission := range submissionRows {
+			submissionsBySession[submission.SessionID] = append(submissionsBySession[submission.SessionID], submission)
 		}
 
 		for _, entry := range ranges {
@@ -190,7 +184,7 @@ func loadSessions(tx *gorm.DB, ids []string) ([]*scheduling.Session, error) {
 		}
 
 		for _, row := range rows {
-			session, err := reconstituteSession(row, membersBySession[row.ID], rangesBySession[row.ID])
+			session, err := reconstituteSession(row, submissionsBySession[row.ID], rangesBySession[row.ID])
 			if err != nil {
 				return nil, err
 			}
@@ -202,55 +196,40 @@ func loadSessions(tx *gorm.DB, ids []string) ([]*scheduling.Session, error) {
 	return result, nil
 }
 
-func reconstituteSession(row sessionModel, memberRows []participantModel, rangeRows []availabilityRangeModel) (*scheduling.Session, error) {
-	participants := make([]participantRow, 0, len(memberRows))
-	indexes := make(map[string]int, len(memberRows))
-
-	for _, member := range memberRows {
-		indexes[member.UserID] = len(participants)
-		participants = append(participants, participantRow{
-			id:        member.UserID,
-			zone:      member.TimeZone,
-			submitted: member.Submitted,
-		})
+func reconstituteSession(row sessionModel, submissionRows []availabilitySubmissionModel, rangeRows []availabilityRangeModel) (*scheduling.Session, error) {
+	rangesByUser := make(map[string][]scheduling.TimeRange, len(submissionRows))
+	for _, submission := range submissionRows {
+		rangesByUser[submission.UserID] = nil
 	}
 
 	for _, entry := range rangeRows {
-		index, ok := indexes[entry.UserID]
-		if !ok || !participants[index].submitted {
-			return nil, fmt.Errorf("availability has no submitted participant")
+		if _, ok := rangesByUser[entry.UserID]; !ok {
+			return nil, fmt.Errorf("availability range has no submission")
 		}
 
-		r, err := scheduling.NewTimeRange(
-			entry.Start,
-			entry.End,
-		)
+		r, err := scheduling.NewTimeRange(entry.Start, entry.End)
 		if err != nil {
 			return nil, err
 		}
-
-		participants[index].ranges = append(participants[index].ranges, r)
+		rangesByUser[entry.UserID] = append(rangesByUser[entry.UserID], r)
 	}
 
-	resultParticipants := make([]scheduling.Participant, 0, len(participants))
-
-	for _, participant := range participants {
-		availability, err := scheduling.NewAvailability(participant.ranges)
+	submissions := make([]scheduling.AvailabilitySubmission, 0, len(submissionRows))
+	for _, submission := range submissionRows {
+		availability, err := scheduling.NewAvailability(rangesByUser[submission.UserID])
 		if err != nil {
 			return nil, err
 		}
 
-		restored, err := scheduling.ReconstituteParticipant(scheduling.ParticipantState{
-			UserID:       participant.id,
-			TimeZone:     participant.zone,
+		restored, err := scheduling.ReconstituteAvailabilitySubmission(scheduling.AvailabilitySubmissionState{
+			UserID:       submission.UserID,
+			TimeZone:     submission.TimeZone,
 			Availability: availability,
-			Submitted:    participant.submitted,
 		})
 		if err != nil {
 			return nil, err
 		}
-
-		resultParticipants = append(resultParticipants, restored)
+		submissions = append(submissions, restored)
 	}
 
 	var confirmed *scheduling.TimeRange
@@ -267,11 +246,12 @@ func reconstituteSession(row sessionModel, memberRows []participantModel, rangeR
 	}
 
 	return scheduling.ReconstituteSession(scheduling.SessionState{
-		ID:           row.ID,
-		CreatorID:    row.CreatorID,
-		Title:        row.Title,
-		Status:       scheduling.SessionStatus(row.Status),
-		Participants: resultParticipants,
-		Confirmed:    confirmed,
+		ID:          row.ID,
+		GroupID:     row.GroupID,
+		CreatorID:   row.CreatorID,
+		Title:       row.Title,
+		Status:      scheduling.SessionStatus(row.Status),
+		Submissions: submissions,
+		Confirmed:   confirmed,
 	})
 }

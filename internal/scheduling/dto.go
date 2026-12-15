@@ -1,6 +1,9 @@
 package scheduling
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // TimeRangeDTO represents a half-open interval as UTC instants.
 type TimeRangeDTO struct {
@@ -14,50 +17,43 @@ type SessionCreationDTO struct {
 
 type SessionDetailsDTO struct {
 	SessionID     string
+	GroupID       string
 	Title         string
 	CreatorID     string
 	Status        string
-	Participants  []ParticipantDetailsDTO
+	Submissions   []AvailabilitySubmissionDTO
 	ConfirmedTime *TimeRangeDTO
 }
 
-type ParticipantDetailsDTO struct {
-	UserID       string
-	TimeZone     string
-	Availability ParticipantAvailabilityDTO
-}
-
-type ParticipantAvailabilityDTO struct {
-	Submitted bool
-	Ranges    []TimeRangeDTO
+type AvailabilitySubmissionDTO struct {
+	UserID   string
+	TimeZone string
+	Ranges   []TimeRangeDTO
 }
 
 type CommonAvailabilityDTO struct {
-	SubmittedParticipantCount int
-	HasCommonAvailability     bool
-	Ranges                    []TimeRangeDTO
-	UnsubmittedUserIDs        []string
+	SubmissionCount int
+	// HasCommonAvailability reports whether current or future common availability
+	// exists before minimum-duration filtering. It may be true when Ranges is empty.
+	HasCommonAvailability bool
+	// Ranges contains common availability after minimum-duration filtering.
+	Ranges []TimeRangeDTO
 }
 
-type ActiveSessionsDTO struct {
-	Open      []OpenSessionSummaryDTO
+type GroupSessionsDTO struct {
+	Open      *OpenSessionSummaryDTO
 	Confirmed []ConfirmedSessionSummaryDTO
 }
 
 type OpenSessionSummaryDTO struct {
-	SessionID                 string
-	Title                     string
-	ParticipantCount          int
-	SubmittedParticipantCount int
-	RequesterHasSubmitted     bool
+	SessionID string
+	Title     string
 }
 
 type ConfirmedSessionSummaryDTO struct {
-	SessionID         string
-	Title             string
-	ParticipantCount  int
-	ConfirmedTime     TimeRangeDTO
-	RequesterTimeZone string
+	SessionID     string
+	Title         string
+	ConfirmedTime TimeRangeDTO
 }
 
 func toTimeRangeDTO(r TimeRange) TimeRangeDTO {
@@ -77,9 +73,37 @@ func toTimeRangeDTOs(ranges []TimeRange) []TimeRangeDTO {
 	return result
 }
 
-func toParticipantAvailabilityDTO(availability Availability, submitted bool) ParticipantAvailabilityDTO {
-	return ParticipantAvailabilityDTO{
-		Submitted: submitted,
-		Ranges:    toTimeRangeDTOs(availability.Ranges()),
+func toAvailabilitySubmissionDTO(submission AvailabilitySubmission) AvailabilitySubmissionDTO {
+	return AvailabilitySubmissionDTO{
+		UserID:   submission.UserID(),
+		TimeZone: submission.TimeZone(),
+		Ranges:   toTimeRangeDTOs(submission.Availability().Ranges()),
 	}
+}
+
+func toSessionDetailsDTO(session *Session) SessionDetailsDTO {
+	submissions := session.Submissions()
+	sort.Slice(submissions, func(i, j int) bool {
+		return submissions[i].UserID() < submissions[j].UserID()
+	})
+
+	details := SessionDetailsDTO{
+		SessionID:   session.ID(),
+		GroupID:     session.GroupID(),
+		Title:       session.Title(),
+		CreatorID:   session.CreatorID(),
+		Status:      string(session.Status()),
+		Submissions: make([]AvailabilitySubmissionDTO, 0, len(submissions)),
+	}
+
+	if confirmed, ok := session.ConfirmedTime(); ok {
+		confirmedDTO := toTimeRangeDTO(confirmed)
+		details.ConfirmedTime = &confirmedDTO
+	}
+
+	for _, submission := range submissions {
+		details.Submissions = append(details.Submissions, toAvailabilitySubmissionDTO(submission))
+	}
+
+	return details
 }

@@ -2,9 +2,6 @@ package sqlite
 
 import (
 	"context"
-	"crypto/sha256"
-	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -34,12 +31,8 @@ func TestRelationalPersistenceAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	session, err := scheduling.NewSession("id", "Meeting", "creator", "UTC")
+	session, err := scheduling.NewSession("id", "group", "Meeting", "creator")
 	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := session.Join("member", "Asia/Seoul"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -49,15 +42,11 @@ func TestRelationalPersistenceAndIsolation(t *testing.T) {
 		meeting,
 	})
 
-	if err := session.SubmitAvailability("member", availability); err != nil {
+	if err := session.SubmitAvailability("member", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := session.Leave("creator"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := session.Confirm("member", meeting, start); err != nil {
+	if err := session.Confirm(meeting, start); err != nil {
 		t.Fatal(err)
 	}
 
@@ -67,8 +56,8 @@ func TestRelationalPersistenceAndIsolation(t *testing.T) {
 
 	requireKind(t, repository.Create(ctx, session), scheduling.Conflict)
 
-	var participants, ranges int
-	if err := repository.writeDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM participants WHERE session_id = ?", "id").Scan(&participants); err != nil {
+	var submissions, ranges int
+	if err := repository.writeDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM availability_submissions WHERE session_id = ?", "id").Scan(&submissions); err != nil {
 		t.Fatal(err)
 	}
 
@@ -76,7 +65,7 @@ func TestRelationalPersistenceAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if participants != 1 || ranges != 1 {
+	if submissions != 1 || ranges != 1 {
 		t.Fatal("relational rows were not saved")
 	}
 
@@ -96,27 +85,26 @@ func TestRelationalPersistenceAndIsolation(t *testing.T) {
 	}
 
 	confirmed, ok := stored.ConfirmedTime()
-	if !ok || !confirmed.Start().Equal(start) || stored.CreatorID() != "creator" || stored.ParticipantCount() != 1 {
+	if !ok || !confirmed.Start().Equal(start) || stored.CreatorID() != "creator" || len(stored.Submissions()) != 1 {
 		t.Fatal("confirmed session did not round trip")
 	}
 
-	if err := stored.RevokeConfirmation("member"); err != nil {
-		t.Fatal(err)
-	}
+	// Mutating the returned value cannot change the authoritative aggregate.
+	*stored = scheduling.Session{}
 
 	stored, err = repository.Get(ctx, "id")
 	if err != nil || stored.Status() != scheduling.SessionConfirmed {
 		t.Fatal("mutating returned session changed persisted state")
 	}
 
-	matches, err := repository.FindByParticipant(ctx, "member")
+	matches, err := repository.FindByGroup(ctx, "group")
 	if err != nil || len(matches) != 1 || matches[0].ID() != "id" {
-		t.Fatalf("participant lookup: %v, %v", matches, err)
+		t.Fatalf("group lookup: %v, %v", matches, err)
 	}
 
-	matches, err = repository.FindByParticipant(ctx, "creator")
+	matches, err = repository.FindByGroup(ctx, "other-group")
 	if err != nil || len(matches) != 0 {
-		t.Fatal("former creator was returned as participant")
+		t.Fatal("another group was returned")
 	}
 
 	_, err = repository.Get(ctx, "missing")
@@ -131,14 +119,18 @@ func TestAtomicUpdatesAndSubmissionState(t *testing.T) {
 	}
 	defer repository.Close()
 
-	session, _ := scheduling.NewSession("id", "Meeting", "creator", "UTC")
+	session, _ := scheduling.NewSession("id", "group", "Meeting", "creator")
 	if err := repository.Create(ctx, session); err != nil {
 		t.Fatal(err)
 	}
 
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r, _ := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{r})
+
 	failure := errors.New("callback failed")
 	err = repository.Update(ctx, "id", func(session *scheduling.Session) error {
-		if err := session.Join("other", "UTC"); err != nil {
+		if err := session.SubmitAvailability("other", "UTC", availability); err != nil {
 			return err
 		}
 
@@ -148,24 +140,23 @@ func TestAtomicUpdatesAndSubmissionState(t *testing.T) {
 		t.Fatal("callback error lost")
 	}
 
-	_, err = repository.writeDB.ExecContext(ctx, `CREATE TRIGGER reject_other BEFORE INSERT ON participants WHEN NEW.user_id = 'other' BEGIN SELECT RAISE(ABORT, 'failed'); END`)
+	_, err = repository.writeDB.ExecContext(ctx, `CREATE TRIGGER reject_other BEFORE INSERT ON availability_submissions WHEN NEW.user_id = 'other' BEGIN SELECT RAISE(ABORT, 'failed'); END`)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	err = repository.Update(ctx, "id", func(session *scheduling.Session) error {
-		return session.Join("other", "UTC")
+		return session.SubmitAvailability("other", "UTC", availability)
 	})
 	requireKind(t, err, scheduling.Internal)
 
 	stored, err := repository.Get(ctx, "id")
-	if err != nil || stored.ParticipantCount() != 1 {
+	if err != nil || len(stored.Submissions()) != 0 {
 		t.Fatal("failed write modified stored session")
 	}
 
-	matches, err := repository.FindByParticipant(ctx, "other")
-	if err != nil || len(matches) != 0 {
-		t.Fatal("failed write modified participant rows")
+	if _, ok := stored.FindSubmissionByUserID("other"); ok {
+		t.Fatal("failed write modified availability records")
 	}
 
 	if _, err := repository.writeDB.ExecContext(ctx, "DROP TRIGGER reject_other"); err != nil {
@@ -173,7 +164,7 @@ func TestAtomicUpdatesAndSubmissionState(t *testing.T) {
 	}
 
 	if err := repository.Update(ctx, "id", func(session *scheduling.Session) error {
-		return session.SubmitAvailability("creator", scheduling.Availability{})
+		return session.SubmitAvailability("creator", "UTC", availability)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -183,20 +174,20 @@ func TestAtomicUpdatesAndSubmissionState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	participant, _ := stored.FindParticipantByID("creator")
-	_, submitted := participant.Availability()
-	if !submitted {
-		t.Fatal("submitted empty availability did not round trip")
+	submission, _ := stored.FindSubmissionByUserID("creator")
+	storedAvailability := submission.Availability()
+	if len(storedAvailability.Ranges()) != 1 || storedAvailability.Ranges()[0] != r {
+		t.Fatal("availability submission did not round trip")
 	}
 
 	if err := repository.Update(ctx, "id", func(session *scheduling.Session) error {
-		return session.Leave("creator")
+		return session.RemoveAvailability("creator")
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	stored, err = repository.Get(ctx, "id")
-	if err != nil || stored.ParticipantCount() != 0 || stored.Status() != scheduling.SessionOpen {
+	if err != nil || len(stored.Submissions()) != 0 || stored.Status() != scheduling.SessionOpen {
 		t.Fatal("empty open session did not round trip")
 	}
 }
@@ -217,10 +208,14 @@ func TestConcurrentUpdatesAcrossRepositories(t *testing.T) {
 	}
 	defer second.Close()
 
-	session, _ := scheduling.NewSession("id", "Meeting", "creator", "UTC")
+	session, _ := scheduling.NewSession("id", "group", "Meeting", "creator")
 	if err := first.Create(ctx, session); err != nil {
 		t.Fatal(err)
 	}
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r, _ := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{r})
 
 	const count = 20
 	results := make(chan error, count)
@@ -235,7 +230,7 @@ func TestConcurrentUpdatesAcrossRepositories(t *testing.T) {
 
 		go func() {
 			results <- repository.Update(ctx, "id", func(session *scheduling.Session) error {
-				return session.Join(id, "UTC")
+				return session.SubmitAvailability(id, "UTC", availability)
 			})
 		}()
 	}
@@ -247,7 +242,7 @@ func TestConcurrentUpdatesAcrossRepositories(t *testing.T) {
 	}
 
 	stored, err := first.Get(ctx, "id")
-	if err != nil || stored.ParticipantCount() != count+1 {
+	if err != nil || len(stored.Submissions()) != count {
 		t.Fatalf("lost concurrent updates: %v", err)
 	}
 }
@@ -270,11 +265,7 @@ func TestServiceWithRelationalRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := service.CreateSession(ctx, "a", "Meeting", "UTC"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := service.JoinSession(ctx, "id", "b", "UTC"); err != nil {
+	if _, err := service.CreateSession(ctx, "group", "a", "Meeting"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -283,42 +274,28 @@ func TestServiceWithRelationalRepository(t *testing.T) {
 		meeting,
 	})
 
-	if err := service.SubmitAvailability(ctx, "id", "a", availability); err != nil {
+	if err := service.SubmitAvailability(ctx, "id", "group", "a", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := service.ConfirmSession(ctx, "id", "b", meeting); err != nil {
+	if err := service.ConfirmSession(ctx, "id", "group", meeting); err != nil {
 		t.Fatal(err)
 	}
 
-	active, err := service.GetActiveSessions(ctx, "a")
+	active, err := service.GetGroupSessions(ctx, "group")
 	if err != nil || len(active.Confirmed) != 1 || active.Confirmed[0].SessionID != "id" {
 		t.Fatalf("active meetings: %+v, %v", active, err)
 	}
 
-	if err := service.RevokeConfirmation(ctx, "id", "a"); err != nil {
-		t.Fatal(err)
-	}
-
 	stored, err := repository.Get(ctx, "id")
-	if err != nil || stored.Status() != scheduling.SessionOpen {
-		t.Fatalf("revoked session: %v", err)
+	if err != nil || stored.Status() != scheduling.SessionConfirmed || stored.GroupID() != "group" {
+		t.Fatalf("confirmed group session: %v", err)
 	}
 
-	if err := service.ConfirmSession(ctx, "id", "b", meeting); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := service.CancelSession(ctx, "id", "a"); err != nil {
-		t.Fatal(err)
-	}
-
-	stored, err = repository.Get(ctx, "id")
-	if err != nil || stored.Status() != scheduling.SessionCancelled {
-		t.Fatalf("cancelled session: %v", err)
-	}
-
-	requireKind(t, service.JoinSession(ctx, "id", "c", "UTC"), scheduling.InvalidState)
+	requireKind(t, service.UpdateTitle(ctx, "id", "group", "Changed"), scheduling.InvalidState)
+	requireKind(t, service.ConfirmSession(ctx, "id", "group", meeting), scheduling.InvalidState)
+	_, err = service.GetSession(ctx, "id", "other-group")
+	requireKind(t, err, scheduling.Forbidden)
 }
 
 func TestTimestampPrecisionAndOrdering(t *testing.T) {
@@ -337,7 +314,7 @@ func TestTimestampPrecisionAndOrdering(t *testing.T) {
 	}
 
 	for i, start := range times {
-		session, err := scheduling.NewSession(fmt.Sprintf("id-%d", i), "Meeting", "user", "UTC")
+		session, err := scheduling.NewSession(fmt.Sprintf("id-%d", i), fmt.Sprintf("group-%d", i), "Meeting", "user")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -351,7 +328,7 @@ func TestTimestampPrecisionAndOrdering(t *testing.T) {
 			r,
 		})
 
-		if err := session.SubmitAvailability("user", availability); err != nil {
+		if err := session.SubmitAvailability("user", "UTC", availability); err != nil {
 			t.Fatal(err)
 		}
 
@@ -364,8 +341,8 @@ func TestTimestampPrecisionAndOrdering(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		participant, _ := stored.FindParticipantByID("user")
-		got, _ := participant.Availability()
+		submission, _ := stored.FindSubmissionByUserID("user")
+		got := submission.Availability()
 		storedRange := got.Ranges()[0]
 
 		if !storedRange.Start().Equal(start) || !storedRange.End().Equal(start.Add(time.Nanosecond)) || storedRange.Start().Location() != time.UTC {
@@ -400,49 +377,7 @@ func TestTimestampPrecisionAndOrdering(t *testing.T) {
 	}
 }
 
-func TestUnversionedDatabaseIsRejectedWithoutChanges(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.sqlite")
-	db, err := sql.Open("sqlite3", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = db.Exec(`
-CREATE TABLE sessions (id TEXT PRIMARY KEY, creator_id TEXT, title TEXT, status TEXT, confirmed_start_sec INTEGER, confirmed_start_nano INTEGER, confirmed_end_sec INTEGER, confirmed_end_nano INTEGER);
-CREATE TABLE participants (session_id TEXT, user_id TEXT, time_zone TEXT, submitted INTEGER, PRIMARY KEY (session_id, user_id), FOREIGN KEY (session_id) REFERENCES sessions(id));
-CREATE INDEX participants_user_id ON participants (user_id, session_id);
-CREATE TABLE availability_ranges (session_id TEXT, user_id TEXT, start_sec INTEGER, start_nano INTEGER, end_sec INTEGER, end_nano INTEGER, FOREIGN KEY (session_id, user_id) REFERENCES participants(session_id, user_id));
-INSERT INTO sessions VALUES ('id', 'former', 'Meeting', 'confirmed', 0, 123, 3600, 456);
-INSERT INTO participants VALUES ('id', 'member', 'UTC', 1);
-INSERT INTO availability_ranges VALUES ('id', 'member', 0, 123, 3600, 456);
-`)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = Open(path)
-	if err == nil {
-		t.Fatal("unversioned database was accepted")
-	}
-
-	db, err = sql.Open("sqlite3", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	var creator string
-	if err := db.QueryRow("SELECT creator_id FROM sessions WHERE id = ?", "id").Scan(&creator); err != nil || creator != "former" {
-		t.Fatalf("unversioned data was modified: %q, %v", creator, err)
-	}
-
-}
-
-func TestReconstitutedSessionWithoutParticipants(t *testing.T) {
+func TestReconstitutedSessionWithoutSubmissions(t *testing.T) {
 	ctx := context.Background()
 	repository, err := Open(":memory:")
 	if err != nil {
@@ -458,6 +393,7 @@ func TestReconstitutedSessionWithoutParticipants(t *testing.T) {
 
 	session, err := scheduling.ReconstituteSession(scheduling.SessionState{
 		ID:        "id",
+		GroupID:   "group",
 		CreatorID: "former",
 		Title:     "historical",
 		Status:    scheduling.SessionConfirmed,
@@ -477,8 +413,8 @@ func TestReconstitutedSessionWithoutParticipants(t *testing.T) {
 	}
 
 	got, ok := stored.ConfirmedTime()
-	if !ok || stored.ParticipantCount() != 0 || stored.CreatorID() != "former" || !got.Start().Equal(start) {
-		t.Fatal("historical session without participants was not restored")
+	if !ok || len(stored.Submissions()) != 0 || stored.CreatorID() != "former" || !got.Start().Equal(start) {
+		t.Fatal("historical session without submissions was not restored")
 	}
 }
 
@@ -492,22 +428,22 @@ func TestTimestampConstraints(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	end := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
 
-	_, err = repository.writeDB.Exec("INSERT INTO sessions (id, creator_id, title, status, confirmed_start, confirmed_end) VALUES (?, ?, ?, ?, ?, ?)", "invalid", "user", "meeting", "confirmed", end, start)
+	_, err = repository.writeDB.Exec("INSERT INTO sessions (id, group_id, creator_id, title, status, confirmed_start, confirmed_end) VALUES (?, ?, ?, ?, ?, ?, ?)", "invalid", "group", "user", "meeting", "confirmed", end, start)
 	if err == nil {
 		t.Fatal("reversed confirmation was accepted")
 	}
 
-	_, err = repository.writeDB.Exec("INSERT INTO sessions (id, creator_id, title, status, confirmed_start) VALUES (?, ?, ?, ?, ?)", "missing", "user", "meeting", "confirmed", start)
+	_, err = repository.writeDB.Exec("INSERT INTO sessions (id, group_id, creator_id, title, status, confirmed_start) VALUES (?, ?, ?, ?, ?, ?)", "missing", "group", "user", "meeting", "confirmed", start)
 	if err == nil {
 		t.Fatal("incomplete confirmation was accepted")
 	}
 
-	_, err = repository.writeDB.Exec("INSERT INTO sessions (id, creator_id, title, status) VALUES (?, ?, ?, ?)", "open", "user", "meeting", "open")
+	_, err = repository.writeDB.Exec("INSERT INTO sessions (id, group_id, creator_id, title, status) VALUES (?, ?, ?, ?, ?)", "open", "group", "user", "meeting", "open")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = repository.writeDB.Exec("INSERT INTO participants (session_id, user_id, time_zone, submitted) VALUES (?, ?, ?, ?)", "open", "user", "UTC", true)
+	_, err = repository.writeDB.Exec("INSERT INTO availability_submissions (session_id, user_id, time_zone) VALUES (?, ?, ?)", "open", "user", "UTC")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,12 +462,8 @@ func TestFullAggregateReplacement(t *testing.T) {
 	}
 	defer repository.Close()
 
-	session, err := scheduling.NewSession("id", "Meeting", "a", "UTC")
+	session, err := scheduling.NewSession("id", "group", "Meeting", "a")
 	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := session.Join("b", "UTC"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -541,11 +473,11 @@ func TestFullAggregateReplacement(t *testing.T) {
 		first,
 	})
 
-	if err := session.SubmitAvailability("a", availability); err != nil {
+	if err := session.SubmitAvailability("a", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := session.SubmitAvailability("b", availability); err != nil {
+	if err := session.SubmitAvailability("b", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
@@ -559,7 +491,7 @@ func TestFullAggregateReplacement(t *testing.T) {
 	})
 
 	if err := repository.Update(ctx, "id", func(session *scheduling.Session) error {
-		return session.SubmitAvailability("a", replacement)
+		return session.SubmitAvailability("a", "UTC", replacement)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -569,24 +501,24 @@ func TestFullAggregateReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, _ := stored.FindParticipantByID("a")
-	aAvailability, _ := a.Availability()
-	b, _ := stored.FindParticipantByID("b")
-	bAvailability, _ := b.Availability()
+	a, _ := stored.FindSubmissionByUserID("a")
+	aAvailability := a.Availability()
+	b, _ := stored.FindSubmissionByUserID("b")
+	bAvailability := b.Availability()
 
 	if !aAvailability.Contains(replacementRange) || !bAvailability.Contains(first) {
-		t.Fatal("aggregate replacement did not preserve participant availability")
+		t.Fatal("aggregate replacement did not preserve submission availability")
 	}
 
 	if err := repository.Update(ctx, "id", func(session *scheduling.Session) error {
-		return session.Leave("a")
+		return session.RemoveAvailability("a")
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	var remaining int
 	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_ranges WHERE user_id = ?", "a").Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("cascade did not remove departed participant ranges: %d, %v", remaining, err)
+		t.Fatalf("cascade did not remove departed submission ranges: %d, %v", remaining, err)
 	}
 }
 
@@ -598,7 +530,7 @@ func TestBatchWritesAndReads(t *testing.T) {
 	}
 	defer repository.Close()
 
-	session, _ := scheduling.NewSession("large", "Large", "user", "UTC")
+	session, _ := scheduling.NewSession("large", "group", "Large", "user")
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	meeting, _ := scheduling.NewTimeRange(start, start.Add(time.Hour))
 	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{
@@ -608,11 +540,7 @@ func TestBatchWritesAndReads(t *testing.T) {
 	for i := 0; i < 120; i++ {
 		id := fmt.Sprintf("member-%03d", i)
 
-		if err := session.Join(id, "UTC"); err != nil {
-			t.Fatal(err)
-		}
-
-		if err := session.SubmitAvailability(id, availability); err != nil {
+		if err := session.SubmitAvailability(id, "UTC", availability); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -622,26 +550,34 @@ func TestBatchWritesAndReads(t *testing.T) {
 	}
 
 	stored, err := repository.Get(ctx, "large")
-	if err != nil || stored.ParticipantCount() != 121 {
+	if err != nil || len(stored.Submissions()) != 120 {
 		t.Fatalf("batched creation: %v", err)
 	}
 
+	confirmedEnd := start.Add(time.Hour)
 	var sessionRows []sessionModel
-	var participantRows []participantModel
+	var submissionRows []availabilitySubmissionModel
+	var rangeRows []availabilityRangeModel
 
 	for i := 0; i < 405; i++ {
 		id := fmt.Sprintf("bulk-%03d", i)
 		sessionRows = append(sessionRows, sessionModel{
-			ID:        id,
-			CreatorID: "user",
-			Title:     "Meeting",
-			Status:    string(scheduling.SessionOpen),
+			ID:             id,
+			GroupID:        "group",
+			CreatorID:      "user",
+			Title:          "Meeting",
+			Status:         string(scheduling.SessionConfirmed),
+			ConfirmedStart: &start,
+			ConfirmedEnd:   &confirmedEnd,
 		})
-		participantRows = append(participantRows, participantModel{
-			SessionID: id,
-			UserID:    "user",
-			TimeZone:  "UTC",
-		})
+		submission, err := scheduling.NewAvailabilitySubmission("user", "UTC", availability)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, ranges := submissionRecords(id, submission)
+		submissionRows = append(submissionRows, row)
+		rangeRows = append(rangeRows, ranges...)
+
 	}
 
 	if err := repository.writeORM.Transaction(func(tx *gorm.DB) error {
@@ -649,7 +585,7 @@ func TestBatchWritesAndReads(t *testing.T) {
 			return err
 		}
 
-		return tx.CreateInBatches(&participantRows, insertBatchSize).Error
+		return insertSubmissionRecords(tx, submissionRows, rangeRows)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -661,7 +597,7 @@ func TestBatchWritesAndReads(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	matches, err := repository.FindByParticipant(ctx, "user")
+	matches, err := repository.FindByGroup(ctx, "group")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -699,124 +635,8 @@ func TestConcurrentRepositoryInitialization(t *testing.T) {
 	defer repository.Close()
 
 	var count int
-	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 2 {
+	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("migration count: %d, %v", count, err)
-	}
-}
-
-func TestNativeTimestampMigration(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		start     string
-		end       string
-		wantError bool
-	}{
-		{
-			name:  "supported timestamps",
-			start: "1000000002026-01-01T00:00:00.000000000Z",
-			end:   "1000000002026-01-01T01:00:00.123456789Z",
-		},
-		{
-			name:      "unsupported year",
-			start:     "1000000010000-01-01T00:00:00.000000000Z",
-			end:       "1000000010000-01-01T01:00:00.000000000Z",
-			wantError: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "old.sqlite")
-			db, err := sql.Open("sqlite3", "file:"+path+"?_foreign_keys=on&_txlock=immediate")
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			initial, err := os.ReadFile("migrations/001_initial.sql")
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			digest := sha256.Sum256(initial)
-
-			_, err = db.Exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL)")
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if _, err := db.Exec(string(initial)); err != nil {
-				t.Fatal(err)
-			}
-
-			if _, err := db.Exec("INSERT INTO schema_migrations (version, checksum) VALUES (?, ?)", 1, hex.EncodeToString(digest[:])); err != nil {
-				t.Fatal(err)
-			}
-
-			_, err = db.Exec("INSERT INTO sessions (id, creator_id, title, status, confirmed_start, confirmed_end) VALUES (?, ?, ?, ?, ?, ?)", "id", "user", "Meeting", "confirmed", tc.start, tc.end)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			_, err = db.Exec("INSERT INTO participants (session_id, user_id, time_zone, submitted) VALUES (?, ?, ?, ?)", "id", "user", "UTC", true)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			_, err = db.Exec("INSERT INTO availability_ranges (session_id, user_id, start, end) VALUES (?, ?, ?, ?)", "id", "user", tc.start, tc.end)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			repository, err := Open(path)
-			if tc.wantError {
-				if err == nil {
-					repository.Close()
-					t.Fatal("unsupported legacy timestamp was accepted")
-				}
-
-				db, err := sql.Open("sqlite3", path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer db.Close()
-
-				var stored string
-				if err := db.QueryRow("SELECT start FROM availability_ranges WHERE session_id = ?", "id").Scan(&stored); err != nil || stored != tc.start {
-					t.Fatalf("failed migration changed data: %s, %v", stored, err)
-				}
-
-				return
-			}
-
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer repository.Close()
-
-			session, err := repository.Get(context.Background(), "id")
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			confirmed, ok := session.ConfirmedTime()
-			if !ok || !confirmed.Start().Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) || confirmed.End().Nanosecond() != 123456789 {
-				t.Fatal("confirmed time was not preserved")
-			}
-
-			participant, _ := session.FindParticipantByID("user")
-			availability, _ := participant.Availability()
-			if len(availability.Ranges()) != 1 || !availability.Ranges()[0].End().Equal(confirmed.End()) {
-				t.Fatal("availability was not preserved")
-			}
-
-			if err := repository.Update(context.Background(), "id", func(session *scheduling.Session) error {
-				return session.RevokeConfirmation("user")
-			}); err != nil {
-				t.Fatal(err)
-			}
-		})
 	}
 }
 
@@ -827,14 +647,14 @@ func TestUnsupportedTimestampsAreRejected(t *testing.T) {
 	}
 	defer repository.Close()
 
-	session, _ := scheduling.NewSession("id", "Meeting", "user", "UTC")
+	session, _ := scheduling.NewSession("id", "group", "Meeting", "user")
 	start := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
 	r, _ := scheduling.NewTimeRange(start, start.Add(time.Hour))
 	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{
 		r,
 	})
 
-	if err := session.SubmitAvailability("user", availability); err != nil {
+	if err := session.SubmitAvailability("user", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
@@ -909,7 +729,7 @@ func TestWALReadSnapshotDoesNotBlockWriter(t *testing.T) {
 		t.Fatalf("WAL mode: %q, %v", journalMode, err)
 	}
 
-	session, err := scheduling.NewSession("id", "Before", "user", "UTC")
+	session, err := scheduling.NewSession("id", "group", "Before", "user")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -938,7 +758,7 @@ func TestWALReadSnapshotDoesNotBlockWriter(t *testing.T) {
 		}
 
 		if err := repository.Update(ctx, "id", func(session *scheduling.Session) error {
-			return session.SetTitle("user", "After")
+			return session.SetTitle("After")
 		}); err != nil {
 			return err
 		}
@@ -981,7 +801,7 @@ func TestInMemoryDatabaseUsesPrivateSinglePool(t *testing.T) {
 		t.Fatal("in-memory database must share one connection")
 	}
 
-	session, err := scheduling.NewSession("id", "Meeting", "user", "UTC")
+	session, err := scheduling.NewSession("id", "group", "Meeting", "user")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -996,4 +816,327 @@ func TestInMemoryDatabaseUsesPrivateSinglePool(t *testing.T) {
 
 	_, err = second.Get(context.Background(), "id")
 	requireKind(t, err, scheduling.NotFound)
+}
+
+func TestGroupIdentityCannotChangeDuringUpdate(t *testing.T) {
+	repository, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+
+	ctx := context.Background()
+	session, err := scheduling.NewSession("session", "group", "Meeting", "creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+
+	err = repository.Update(ctx, "session", func(session *scheduling.Session) error {
+		replacement, err := scheduling.NewSession(session.ID(), "another-group", "Changed", session.CreatorID())
+		if err != nil {
+			return err
+		}
+		*session = *replacement
+		return nil
+	})
+	requireKind(t, err, scheduling.InvalidInput)
+
+	stored, err := repository.Get(ctx, "session")
+	if err != nil || stored.GroupID() != "group" || stored.Title() != "Meeting" {
+		t.Fatalf("failed reassignment changed stored state: %+v, %v", stored, err)
+	}
+}
+
+func TestRepositoryRejectsInvalidSubmissions(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		timeZone string
+		hasRange bool
+	}{
+		{name: "empty submission", timeZone: "UTC"},
+		{name: "invalid time zone", timeZone: "Invalid/Zone", hasRange: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repository, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer repository.Close()
+
+			ctx := context.Background()
+			session, err := scheduling.NewSession("session", "group", "Meeting", "creator")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := repository.Create(ctx, session); err != nil {
+				t.Fatal(err)
+			}
+			row := availabilitySubmissionModel{SessionID: "session", UserID: "user", TimeZone: tc.timeZone}
+			if err := repository.writeORM.Create(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			if tc.hasRange {
+				start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+				r := availabilityRangeModel{SessionID: "session", UserID: "user", Start: start, End: start.Add(time.Hour)}
+				if err := repository.writeORM.Create(&r).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			_, err = repository.Get(ctx, "session")
+			requireKind(t, err, scheduling.Internal)
+			var count int
+			if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_submissions WHERE session_id = ?", "session").Scan(&count); err != nil || count != 1 {
+				t.Fatalf("invalid submission row was silently changed: %d, %v", count, err)
+			}
+		})
+	}
+}
+
+func TestRangeInsertFailureRollsBackAggregate(t *testing.T) {
+	ctx := context.Background()
+	repository, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r, _ := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{r})
+	session, err := scheduling.NewSession("session", "group", "Meeting", "creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SubmitAvailability("user", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	const rejectRanges = `CREATE TRIGGER reject_ranges BEFORE INSERT ON availability_ranges BEGIN SELECT RAISE(ABORT, 'failed'); END`
+	if _, err := repository.writeDB.Exec(rejectRanges); err != nil {
+		t.Fatal(err)
+	}
+	requireKind(t, repository.Create(ctx, session), scheduling.Internal)
+	_, err = repository.Get(ctx, "session")
+	requireKind(t, err, scheduling.NotFound)
+
+	if _, err := repository.writeDB.Exec("DROP TRIGGER reject_ranges"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.writeDB.Exec(rejectRanges); err != nil {
+		t.Fatal(err)
+	}
+
+	replacementRange, _ := scheduling.NewTimeRange(start.Add(2*time.Hour), start.Add(3*time.Hour))
+	replacement, _ := scheduling.NewAvailability([]scheduling.TimeRange{replacementRange})
+	err = repository.Update(ctx, "session", func(session *scheduling.Session) error {
+		if err := session.SetTitle("Changed"); err != nil {
+			return err
+		}
+		return session.SubmitAvailability("user", "Asia/Seoul", replacement)
+	})
+	requireKind(t, err, scheduling.Internal)
+
+	stored, err := repository.Get(ctx, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	submission, ok := stored.FindSubmissionByUserID("user")
+	if !ok || stored.Title() != "Meeting" || submission.TimeZone() != "UTC" ||
+		len(submission.Availability().Ranges()) != 1 || submission.Availability().Ranges()[0] != r {
+		t.Fatal("failed range insert partially persisted the aggregate replacement")
+	}
+}
+
+func TestSubmissionForeignKeysAndCascades(t *testing.T) {
+	for _, target := range []string{"submission", "session"} {
+		t.Run(target, func(t *testing.T) {
+			ctx := context.Background()
+			repository, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer repository.Close()
+
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			r, _ := scheduling.NewTimeRange(start, start.Add(time.Hour))
+			availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{r})
+			session, err := scheduling.NewSession("session", "group", "Meeting", "creator")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := session.SubmitAvailability("user", "UTC", availability); err != nil {
+				t.Fatal(err)
+			}
+			if err := repository.Create(ctx, session); err != nil {
+				t.Fatal(err)
+			}
+			other, err := scheduling.NewSession("other", "other-group", "Other", "creator")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := repository.Create(ctx, other); err != nil {
+				t.Fatal(err)
+			}
+
+			orphan := availabilitySubmissionModel{SessionID: "missing", UserID: "user", TimeZone: "UTC"}
+			if err := repository.writeORM.Create(&orphan).Error; err == nil {
+				t.Fatal("submission without a session was accepted")
+			}
+			duplicate := availabilitySubmissionModel{SessionID: "session", UserID: "user", TimeZone: "UTC"}
+			if err := repository.writeORM.Create(&duplicate).Error; err == nil {
+				t.Fatal("duplicate user submission was accepted")
+			}
+			orphanRange := availabilityRangeModel{SessionID: "other", UserID: "user", Start: start, End: start.Add(time.Hour)}
+			if err := repository.writeORM.Create(&orphanRange).Error; err == nil {
+				t.Fatal("range matched a submission in another session")
+			}
+
+			statement := "DELETE FROM availability_submissions WHERE session_id = ? AND user_id = ?"
+			args := []any{"session", "user"}
+			if target == "session" {
+				statement = "DELETE FROM sessions WHERE id = ?"
+				args = []any{"session"}
+			}
+			if _, err := repository.writeDB.Exec(statement, args...); err != nil {
+				t.Fatal(err)
+			}
+
+			var count int
+			if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_submissions WHERE session_id = ?", "session").Scan(&count); err != nil || count != 0 {
+				t.Fatalf("submission rows after deletion: %d, %v", count, err)
+			}
+			if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_ranges WHERE session_id = ?", "session").Scan(&count); err != nil || count != 0 {
+				t.Fatalf("range rows after deletion: %d, %v", count, err)
+			}
+			if _, err := repository.Get(ctx, "other"); err != nil {
+				t.Fatalf("deletion affected another session: %v", err)
+			}
+			if target == "submission" {
+				stored, err := repository.Get(ctx, "session")
+				if err != nil || len(stored.Submissions()) != 0 {
+					t.Fatalf("submission deletion affected the session: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestReconstitutionRejectsInvalidStoredRanges(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		end  time.Time
+	}{
+		{name: "empty interval", end: start},
+		{name: "reversed interval", end: start.Add(-time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := reconstituteSession(
+				sessionModel{
+					ID:        "session",
+					GroupID:   "group",
+					CreatorID: "creator",
+					Title:     "Meeting",
+					Status:    string(scheduling.SessionOpen),
+				},
+				[]availabilitySubmissionModel{{SessionID: "session", UserID: "user", TimeZone: "UTC"}},
+				[]availabilityRangeModel{{SessionID: "session", UserID: "user", Start: start, End: tc.end}},
+			)
+			requireKind(t, err, scheduling.InvalidInput)
+		})
+	}
+}
+
+func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
+	ctx := context.Background()
+	repository, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	nextID := 0
+	service, err := scheduling.NewService(repository, func() time.Time { return now }, func() string {
+		nextID++
+		return fmt.Sprintf("session-%d", nextID)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := service.CreateSession(ctx, "group", "creator", "Meeting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, _ := scheduling.NewTimeRange(now, now.Add(time.Hour))
+	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{selected})
+	if err := service.SubmitAvailability(ctx, created.SessionID, "group", "user", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ConfirmSession(ctx, created.SessionID, "group", selected); err != nil {
+		t.Fatal(err)
+	}
+	current, err := service.CreateSession(ctx, "group", "another-member", "Next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, userID := range []string{"user", "other"} {
+		if err := service.SubmitAvailability(ctx, current.SessionID, "group", userID, "UTC", availability); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open, err := service.GetOpenSession(ctx, "group")
+	if err != nil || open == nil || open.SessionID != current.SessionID || len(open.Submissions) != 2 {
+		t.Fatalf("open session: %+v, %v", open, err)
+	}
+	requireKind(t, service.WithdrawAvailability(ctx, current.SessionID, "other-group", "user"), scheduling.Forbidden)
+	if err := service.WithdrawAvailability(ctx, current.SessionID, "group", "user"); err != nil {
+		t.Fatal(err)
+	}
+	mine, err := service.GetMyAvailability(ctx, current.SessionID, "group", "user")
+	if err != nil || mine != nil {
+		t.Fatalf("withdrawn submission: %+v, %v", mine, err)
+	}
+	if err := service.SubmitAvailability(ctx, current.SessionID, "group", "user", "Asia/Seoul", availability); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+		t.Fatal(err)
+	}
+	open, err = service.GetOpenSession(ctx, "group")
+	if err != nil || open == nil || len(open.Submissions) != 1 || open.Submissions[0].UserID != "other" {
+		t.Fatal("departure changed the wrong current submissions")
+	}
+	history, err := service.GetSession(ctx, created.SessionID, "group")
+	if err != nil || len(history.Submissions) != 1 || history.Submissions[0].UserID != "user" {
+		t.Fatal("departure changed confirmed history")
+	}
+	requireKind(t, service.DeleteSession(ctx, created.SessionID, "other-group"), scheduling.Forbidden)
+	for _, id := range []string{created.SessionID, current.SessionID} {
+		if err := service.DeleteSession(ctx, id, "group"); err != nil {
+			t.Fatal(err)
+		}
+		_, err := repository.Get(ctx, id)
+		requireKind(t, err, scheduling.NotFound)
+	}
+	open, err = service.GetOpenSession(ctx, "group")
+	if err != nil || open != nil {
+		t.Fatalf("deleted open session: %+v, %v", open, err)
+	}
+	if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_submissions").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("service deletion retained submissions: %d, %v", count, err)
+	}
+	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_ranges").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("service deletion retained ranges: %d, %v", count, err)
+	}
 }

@@ -2,10 +2,12 @@ package scheduling
 
 import "context"
 
-// SessionRepository provides atomic session creation and updates.
+// SessionRepository provides isolated reads and atomic Session writes.
+// Callers must supply globally unique Session IDs and never reuse a deleted ID.
 type SessionRepository interface {
 	// Create persists a new session without replacing an existing ID.
-	// Duplicate IDs return Conflict.
+	// Duplicate IDs and a second Open Session in the same Group return Conflict.
+	// A Group may have any number of Confirmed Sessions.
 	// The repository must not retain mutable caller state.
 	Create(ctx context.Context, session *Session) error
 
@@ -13,11 +15,23 @@ type SessionRepository interface {
 	// A missing ID returns NotFound; callers may not mutate stored state through it.
 	Get(ctx context.Context, id string) (*Session, error)
 
-	// FindByParticipant returns only sessions where userID is a current participant.
+	// FindByGroup returns all sessions in the group, including past confirmed meetings.
 	// Each session is an isolated, consistent snapshot. The collection must not
 	// contain nil sessions or duplicate session IDs. No ordering is guaranteed,
 	// and an empty result is not an error.
-	FindByParticipant(ctx context.Context, userID string) ([]*Session, error)
+	FindByGroup(ctx context.Context, groupID string) ([]*Session, error)
+
+	// FindOpenByGroup returns an isolated snapshot of the Group's Open Session.
+	// If no Open Session exists, it returns (nil, nil).
+	FindOpenByGroup(ctx context.Context, groupID string) (*Session, error)
+
+	// Delete permanently removes a Session and all its submissions atomically,
+	// regardless of status or scheduled dates. A missing ID returns NotFound.
+	// Deletion and concurrent updates must be equivalent to a valid sequential
+	// execution: updates committed before deletion are removed with the Session;
+	// updates executing after deletion return NotFound without invoking change.
+	// A failure must leave the entire aggregate unchanged.
+	Delete(ctx context.Context, id string) error
 
 	// Update applies change to an isolated copy of the current session
 	// and persists the result atomically.
@@ -34,6 +48,10 @@ type SessionRepository interface {
 	//
 	// The callback must not run after Update returns.
 	// A missing ID returns NotFound.
+	// Update must never insert or recreate a missing Session or target a different
+	// Session when the Group's Open Session changes. Session and Group IDs cannot
+	// change. Changes must preserve Group-level Open Session uniqueness; violations
+	// return Conflict. Failed writes must not prevent later valid Group operations.
 	// Callback errors retain their classifications and causes.
 	Update(ctx context.Context, id string, change func(*Session) error) error
 }
