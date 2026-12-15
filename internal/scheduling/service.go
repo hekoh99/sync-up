@@ -63,30 +63,26 @@ func (s *Service) GetSession(ctx context.Context, sessionID, groupID string) (Se
 		return SessionDetailsDTO{}, err
 	}
 
-	submissions := session.Submissions()
-	sort.Slice(submissions, func(i, j int) bool {
-		return submissions[i].UserID() < submissions[j].UserID()
-	})
+	return toSessionDetailsDTO(session), nil
+}
 
-	details := SessionDetailsDTO{
-		SessionID:   session.ID(),
-		GroupID:     session.GroupID(),
-		Title:       session.Title(),
-		CreatorID:   session.CreatorID(),
-		Status:      string(session.Status()),
-		Submissions: make([]AvailabilitySubmissionDTO, 0, len(submissions)),
+// GetOpenSession returns the Group's Open Session, or nil when none exists.
+func (s *Service) GetOpenSession(ctx context.Context, groupID string) (*SessionDetailsDTO, error) {
+	session, err := s.repository.FindOpenByGroup(ctx, groupID)
+	if err != nil {
+		return nil, serviceRepositoryError("Service.GetOpenSession", err)
 	}
 
-	if confirmed, ok := session.ConfirmedTime(); ok {
-		confirmedDTO := toTimeRangeDTO(confirmed)
-		details.ConfirmedTime = &confirmedDTO
+	if session == nil {
+		return nil, nil
 	}
 
-	for _, submission := range submissions {
-		details.Submissions = append(details.Submissions, toAvailabilitySubmissionDTO(submission))
+	if err := requireGroup(session, groupID); err != nil {
+		return nil, err
 	}
 
-	return details, nil
+	result := toSessionDetailsDTO(session)
+	return &result, nil
 }
 
 // GetGroupSessions includes both current scheduling and confirmed meeting history.
@@ -231,6 +227,62 @@ func (s *Service) SubmitAvailability(
 	return nil
 }
 
+// 사용자가 직접 자기가 제출한 availability를 삭제하는 메서드. Open 상태에서만 가능.
+func (s *Service) WithdrawAvailability(ctx context.Context, sessionID, groupID, userID string) error {
+	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		if err := requireGroup(session, groupID); err != nil {
+			return err
+		}
+
+		return session.RemoveAvailability(userID)
+	})
+	if err != nil {
+		return serviceRepositoryError("Service.WithdrawAvailability", err)
+	}
+
+	return nil
+}
+
+// 사용자가 채팅방을 나갈 때에 대한 처리.
+// HandleMemberDeparture accepts trusted departure events from adapters, which
+// must handle event ordering and reject stale events after a user rejoins.
+// The operation remains bound to the Open Session found by its initial lookup.
+func (s *Service) HandleMemberDeparture(ctx context.Context, groupID, departedUserID string) error {
+	open, err := s.repository.FindOpenByGroup(ctx, groupID)
+	if err != nil {
+		return serviceRepositoryError("Service.HandleMemberDeparture", err)
+	}
+
+	if open == nil {
+		return nil
+	}
+
+	if err := requireGroup(open, groupID); err != nil {
+		return err
+	}
+
+	err = s.repository.Update(ctx, open.ID(), func(session *Session) error {
+		if err := requireGroup(session, groupID); err != nil {
+			return err
+		}
+
+		if session.Status() == SessionConfirmed {
+			return nil
+		}
+
+		return session.RemoveAvailability(departedUserID)
+	})
+	if err != nil {
+		var classified *Error
+		if errors.As(err, &classified) && classified.Kind == NotFound {
+			return nil
+		}
+		return serviceRepositoryError("Service.HandleMemberDeparture", err)
+	}
+
+	return nil
+}
+
 // GetCommonAvailability uses a one-hour minimum when minimumDuration is nil.
 // An explicit zero returns all common ranges.
 func (s *Service) GetCommonAvailability(
@@ -287,6 +339,25 @@ func (s *Service) ConfirmSession(ctx context.Context, sessionID, groupID string,
 	})
 	if err != nil {
 		return serviceRepositoryError("Service.ConfirmSession", err)
+	}
+
+	return nil
+}
+
+func (s *Service) DeleteSession(ctx context.Context, sessionID, groupID string) error {
+	session, err := s.repository.Get(ctx, sessionID)
+	if err != nil {
+		return serviceRepositoryError("Service.DeleteSession", err)
+	}
+
+	if err := requireGroup(session, groupID); err != nil {
+		return err
+	}
+
+	// Group identity is immutable and Session IDs are never reused, so the
+	// authorization remains valid even if the Session changes before deletion.
+	if err := s.repository.Delete(ctx, sessionID); err != nil {
+		return serviceRepositoryError("Service.DeleteSession", err)
 	}
 
 	return nil

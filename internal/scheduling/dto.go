@@ -1,6 +1,9 @@
 package scheduling
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // TimeRangeDTO represents a half-open interval as UTC instants.
 type TimeRangeDTO struct {
@@ -76,4 +79,31 @@ func toAvailabilitySubmissionDTO(submission AvailabilitySubmission) Availability
 		TimeZone: submission.TimeZone(),
 		Ranges:   toTimeRangeDTOs(submission.Availability().Ranges()),
 	}
+}
+
+func toSessionDetailsDTO(session *Session) SessionDetailsDTO {
+	submissions := session.Submissions()
+	sort.Slice(submissions, func(i, j int) bool {
+		return submissions[i].UserID() < submissions[j].UserID()
+	})
+
+	details := SessionDetailsDTO{
+		SessionID:   session.ID(),
+		GroupID:     session.GroupID(),
+		Title:       session.Title(),
+		CreatorID:   session.CreatorID(),
+		Status:      string(session.Status()),
+		Submissions: make([]AvailabilitySubmissionDTO, 0, len(submissions)),
+	}
+
+	if confirmed, ok := session.ConfirmedTime(); ok {
+		confirmedDTO := toTimeRangeDTO(confirmed)
+		details.ConfirmedTime = &confirmedDTO
+	}
+
+	for _, submission := range submissions {
+		details.Submissions = append(details.Submissions, toAvailabilitySubmissionDTO(submission))
+	}
+
+	return details
 }

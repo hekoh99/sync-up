@@ -26,4 +26,4 @@ SyncUp is a chatbot designed to simplify group scheduling across time zones. Mem
 
 ## Development Status
 
-Currently in early development. The documentation describes the revised target behavior; existing scheduling code and persistence still require alignment with the function specification. Platform-specific membership event detection and recovery mechanisms are deferred until adapter implementation.
+The core scheduling domain, application use cases, and SQLite persistence are implemented. Messaging adapters remain under development, including platform-specific authentication, Group membership verification, and membership event detection, ordering, and recovery.

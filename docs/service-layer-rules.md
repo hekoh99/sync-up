@@ -171,7 +171,7 @@ This replaces the earlier participant-based active-session query policy.
 
 **Input:** Group context and requester ID.
 
-Return the Group's Open Session, if one exists. Absence is valid and must not be treated as a missing required resource. Apply the same Group authorization as other queries.
+Use `FindOpenByGroup` and return an optional `SessionDetailsDTO` from that consistent snapshot. `(nil, nil)` means the Group has no Open Session. Verify that a returned Session belongs to the authorized Group before constructing the DTO. The requester does not need an Availability submission.
 
 Looking up the current Open Session for display does not authorize later mutations to follow a moving Group-level pointer. Once a user operation targets a Session, it remains bound to that Session ID.
 
@@ -226,18 +226,18 @@ Verify access, invoke the domain removal operation for the requester's own submi
 - A nonexistent submission is a no-op.
 - The requester becomes unsubmitted and retains Group-based permissions.
 - Removing the last submission does not delete or close the Session.
-- Reject withdrawal from a Confirmed Session.
+- Reject withdrawal from a Confirmed Session. A missing Session returns `NotFound`; do not redirect the request to the Group's replacement Open Session.
 
-### 5.10 ProcessGroupDeparture
+### 5.10 HandleMemberDeparture
 
-**Input:** Trusted departure context identifying the Group and departed user, with sufficient event context to uphold stale-event protection.
+**Input:** Group ID and departed User ID supplied through a trusted adapter path. Adapters establish event freshness, handle duplication and ordering, and reject stale departure events after rejoining before invoking this use case. The departed user does not need current member authorization.
 
 1. Accept only the trusted event path and apply adapter-provided event validity guarantees.
 2. Locate the applicable Open Session in that Group, if any.
 3. Bind the removal to that Session's unique ID and validate its authoritative state.
 4. Invoke the same domain removal operation used for voluntary withdrawal and persist atomically.
 
-If no applicable Open Session or submission exists, make no changes. Confirmed Sessions are unaffected. If confirmation wins a race, departure processing must preserve the now-Confirmed Session's submissions.
+Look up the Open Session once and bind the atomic update to that Session ID. If no applicable Open Session or submission exists, make no changes. If deletion wins the race, treat the update's `NotFound` as a no-op without another lookup. If confirmation wins, leave the now-Confirmed Session's submissions unchanged. Other errors preserve their classifications and causes.
 
 Do not redirect an in-flight removal to a replacement Session if the original Session is deleted or confirmed. Do not remove a submission made after the user rejoined because an old departure event arrived late. Rejoining does not restore a submission already removed.
 
@@ -287,7 +287,7 @@ Success permanently freezes the title, Availability, and confirmed range, and pe
 
 Any current Group member may permanently delete an Open or Confirmed Session in their Group, regardless of scheduled dates or their submission status.
 
-Verify Group access against the authoritative Session and atomically delete it with its associated submissions. Failed deletion must not leave partial data removal. Deletion is irreversible and creates no Cancelled state.
+Retrieve the requested Session by ID and verify its Group, then delete that exact ID through the repository. Group identity is immutable and Session IDs are never reused, so this authorization remains valid if the Session is modified before deletion. A missing Session, including one deleted concurrently after lookup, returns `NotFound`. Failed deletion must not leave partial data removal. Deletion is irreversible and creates no Cancelled state.
 
 Deleting an Open Session frees the Group to create a new one. A request targeting the deleted ID must never affect a subsequently created Session.
 

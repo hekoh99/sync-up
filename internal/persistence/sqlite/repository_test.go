@@ -1053,3 +1053,90 @@ func TestReconstitutionRejectsInvalidStoredRanges(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
+	ctx := context.Background()
+	repository, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	nextID := 0
+	service, err := scheduling.NewService(repository, func() time.Time { return now }, func() string {
+		nextID++
+		return fmt.Sprintf("session-%d", nextID)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := service.CreateSession(ctx, "group", "creator", "Meeting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, _ := scheduling.NewTimeRange(now, now.Add(time.Hour))
+	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{selected})
+	if err := service.SubmitAvailability(ctx, created.SessionID, "group", "user", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ConfirmSession(ctx, created.SessionID, "group", selected); err != nil {
+		t.Fatal(err)
+	}
+	current, err := service.CreateSession(ctx, "group", "another-member", "Next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, userID := range []string{"user", "other"} {
+		if err := service.SubmitAvailability(ctx, current.SessionID, "group", userID, "UTC", availability); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open, err := service.GetOpenSession(ctx, "group")
+	if err != nil || open == nil || open.SessionID != current.SessionID || len(open.Submissions) != 2 {
+		t.Fatalf("open session: %+v, %v", open, err)
+	}
+	requireKind(t, service.WithdrawAvailability(ctx, current.SessionID, "other-group", "user"), scheduling.Forbidden)
+	if err := service.WithdrawAvailability(ctx, current.SessionID, "group", "user"); err != nil {
+		t.Fatal(err)
+	}
+	mine, err := service.GetMyAvailability(ctx, current.SessionID, "group", "user")
+	if err != nil || mine != nil {
+		t.Fatalf("withdrawn submission: %+v, %v", mine, err)
+	}
+	if err := service.SubmitAvailability(ctx, current.SessionID, "group", "user", "Asia/Seoul", availability); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+		t.Fatal(err)
+	}
+	open, err = service.GetOpenSession(ctx, "group")
+	if err != nil || open == nil || len(open.Submissions) != 1 || open.Submissions[0].UserID != "other" {
+		t.Fatal("departure changed the wrong current submissions")
+	}
+	history, err := service.GetSession(ctx, created.SessionID, "group")
+	if err != nil || len(history.Submissions) != 1 || history.Submissions[0].UserID != "user" {
+		t.Fatal("departure changed confirmed history")
+	}
+	requireKind(t, service.DeleteSession(ctx, created.SessionID, "other-group"), scheduling.Forbidden)
+	for _, id := range []string{created.SessionID, current.SessionID} {
+		if err := service.DeleteSession(ctx, id, "group"); err != nil {
+			t.Fatal(err)
+		}
+		_, err := repository.Get(ctx, id)
+		requireKind(t, err, scheduling.NotFound)
+	}
+	open, err = service.GetOpenSession(ctx, "group")
+	if err != nil || open != nil {
+		t.Fatalf("deleted open session: %+v, %v", open, err)
+	}
+	if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_submissions").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("service deletion retained submissions: %d, %v", count, err)
+	}
+	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_ranges").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("service deletion retained ranges: %d, %v", count, err)
+	}
+}

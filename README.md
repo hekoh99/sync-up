@@ -13,16 +13,18 @@ current or future common time range or delete a Session.
 - [Domain rules](docs/domain-rules.md): target domain model and invariants.
 - [Application service specification](docs/service-layer-rules.md): use cases, access control, persistence contracts, and testing requirements.
 
-The design documents describe the revised target behavior. Existing scheduling
-code and persistence still require alignment with the function specification;
-the development instructions below describe the current project setup.
+The design documents define the scheduling behavior and adapter boundaries.
+The core domain, application use cases, and SQLite persistence are implemented;
+messaging platform adapters remain under development.
 
 Session identity and lifecycle now use Groups and irreversible confirmation.
 Availability uses nonempty `AvailabilitySubmission` records; a record exists
 only after submission and can be withdrawn while the Session is Open.
 The repository enforces one Open Session per Group, retrieves the current Open
-Session, and permanently deletes Sessions with their submissions. Application
-withdrawal, Group departure, and Session deletion use cases remain follow-up work.
+Session, and permanently deletes Sessions with their submissions. The application
+provides Open Session retrieval, voluntary withdrawal, trusted member departure
+handling, and Group-scoped deletion. Adapters authenticate members and validate
+membership-event freshness before invoking these use cases.
 
 SQLite stores availability submissions and their ranges in separate tables.
 A submission row exists only for submitted availability; there is no membership
