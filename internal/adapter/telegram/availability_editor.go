@@ -32,6 +32,8 @@ type AvailabilityEditor struct {
 	hadSubmission bool
 }
 
+func (*AvailabilityEditor) inputFlowData() {}
+
 // NewAvailabilityEditor initializes an editor from a complete existing submission,
 // or an empty editor when submission is nil. It never changes persisted data.
 func NewAvailabilityEditor(submission *scheduling.AvailabilitySubmissionDTO) (*AvailabilityEditor, error) {

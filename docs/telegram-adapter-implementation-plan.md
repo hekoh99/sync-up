@@ -169,6 +169,11 @@ Submitting existing Availability without changes preserves its exact time ranges
 - Remove completed, cancelled, expired, and invalidated input state.
 - Protect in-memory state against concurrent access.
 
+The manager signals an active-flow conflict and requires the current flow ID
+for replacement. The Telegram UI will request and handle confirmation when
+concrete input flows are implemented. Flow-specific data and transitions remain
+part of those flows; Callback step validation is implemented in Task 06.
+
 **Completion Criteria**
 
 Multiple users in the same group can independently maintain input flows. Interrupted input and Bot restarts do not modify previously persisted Scheduling data.
@@ -708,7 +713,7 @@ All essential functionality works together in the actual Telegram environment us
 - [x] Task 02. Time Zone Search
 - [x] Task 03. Local Date and Time Slot Generation
 - [x] Task 04. Availability Editing Model
-- [ ] Task 05. User Input State Management
+- [x] Task 05. User Input State Management
 - [ ] Task 06. Callback Identification and Validation
 - [ ] Task 07. Chat Identity and Settings Persistence
 - [ ] Task 08. Group-Based Request Execution Management

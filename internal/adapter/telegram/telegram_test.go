@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -461,5 +462,286 @@ func TestAvailabilityEditorSelectionAndToggleValidation(t *testing.T) {
 	}
 	if len(editor.Ranges()) != 0 {
 		t.Fatal("invalid interactions changed the editor")
+	}
+}
+
+func TestInputStateManagerLifecycleAndIsolation(t *testing.T) {
+	manager := NewInputStateManager()
+	firstKey := InputKey{GroupID: "group-a", UserID: "user-a"}
+	otherUser := InputKey{GroupID: "group-a", UserID: "user-b"}
+	otherGroup := InputKey{GroupID: "group-b", UserID: "user-a"}
+	initial := InputState{Operation: "availability", Step: "date", SessionID: "session-a"}
+
+	first, err := manager.Start(firstKey, initial)
+	if err != nil || first.FlowID == "" {
+		t.Fatalf("start = %+v, %v", first, err)
+	}
+	if _, err := manager.Start(firstKey, initial); !errors.Is(err, ErrInputAlreadyActive) {
+		t.Fatalf("starting a second flow = %v", err)
+	}
+	if _, err := manager.Start(otherUser, initial); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Start(otherGroup, initial); err != nil {
+		t.Fatal(err)
+	}
+
+	stored, err := manager.Get(firstKey)
+	if err != nil || stored.FlowID != first.FlowID {
+		t.Fatalf("stored flow = %+v, %v", stored, err)
+	}
+
+	replacement, err := manager.Replace(firstKey, first.FlowID, InputState{Operation: "rename", SessionID: "session-b"})
+	if err != nil || replacement.FlowID == first.FlowID {
+		t.Fatalf("replace = %+v, %v", replacement, err)
+	}
+	if _, err := manager.Replace(firstKey, first.FlowID, initial); !errors.Is(err, ErrInputOutdated) {
+		t.Fatalf("outdated replacement = %v", err)
+	}
+	if err := manager.Remove(firstKey, first.FlowID); !errors.Is(err, ErrInputOutdated) {
+		t.Fatalf("outdated removal = %v", err)
+	}
+	if err := manager.Remove(firstKey, replacement.FlowID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Get(firstKey); !errors.Is(err, ErrInputNotFound) {
+		t.Fatalf("removed state = %v", err)
+	}
+	if _, err := manager.Get(otherUser); err != nil {
+		t.Fatalf("another user's state was removed: %v", err)
+	}
+	if _, err := manager.Get(otherGroup); err != nil {
+		t.Fatalf("another group's state was removed: %v", err)
+	}
+
+	freshManager := NewInputStateManager()
+	if _, err := freshManager.Get(otherUser); !errors.Is(err, ErrInputNotFound) {
+		t.Fatalf("new manager retained input state: %v", err)
+	}
+}
+
+func TestInputStateManagerExpirationAndReplyCorrelation(t *testing.T) {
+	manager := NewInputStateManager()
+	now := time.Date(2030, time.January, 1, 12, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
+	key := InputKey{GroupID: "group", UserID: "user"}
+	state, err := manager.Start(key, InputState{
+		Operation:       "title",
+		Step:            "title input",
+		PromptMessageID: 123,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(29 * time.Minute)
+	if _, err := manager.GetForReply(key, 124); !errors.Is(err, ErrInputReplyMismatch) {
+		t.Fatalf("reply to another prompt = %v", err)
+	}
+	if _, err := manager.GetForReply(key, 0); !errors.Is(err, ErrInputReplyMismatch) {
+		t.Fatalf("reply without a prompt = %v", err)
+	}
+	if _, err := manager.Get(key); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(time.Minute)
+	if _, err := manager.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatalf("invalid replies or read extended timeout: %v", err)
+	}
+
+	state, err = manager.Start(key, InputState{Operation: "title", PromptMessageID: 123})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(29 * time.Minute)
+	state, err = manager.GetForReply(key, 123)
+	if err != nil || !state.LastActivity.Equal(now) {
+		t.Fatalf("valid reply = %+v, %v", state, err)
+	}
+
+	now = now.Add(29 * time.Minute)
+	state.Step = "confirm"
+	state.PromptMessageID = 456
+	state, err = manager.Update(key, state.FlowID, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.GetForReply(key, 123); !errors.Is(err, ErrInputReplyMismatch) {
+		t.Fatalf("reply to previous prompt = %v", err)
+	}
+
+	now = now.Add(30 * time.Minute)
+	if removed := manager.PruneExpired(); removed != 1 {
+		t.Fatalf("pruned %d expired states, want 1", removed)
+	}
+	if err := manager.Remove(key, state.FlowID); !errors.Is(err, ErrInputNotFound) {
+		t.Fatalf("remove expired flow = %v", err)
+	}
+}
+
+func TestInputStateManagerSessionAndGroupInvalidation(t *testing.T) {
+	manager := NewInputStateManager()
+	firstKey := InputKey{GroupID: "group-a", UserID: "user-a"}
+	secondKey := InputKey{GroupID: "group-a", UserID: "user-b"}
+	otherGroup := InputKey{GroupID: "group-b", UserID: "user-a"}
+	first, err := manager.Start(firstKey, InputState{Operation: "edit", SessionID: "session-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Start(secondKey, InputState{Operation: "edit", SessionID: "session-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Start(otherGroup, InputState{Operation: "edit", SessionID: "session-a"}); err != nil {
+		t.Fatal(err)
+	}
+
+	first.SessionID = "session-b"
+	if _, err := manager.Update(firstKey, first.FlowID, first); !errors.Is(err, ErrInputOutdated) {
+		t.Fatalf("retargeting an active flow = %v", err)
+	}
+	if removed := manager.InvalidateSession("group-a", "session-a"); removed != 2 {
+		t.Fatalf("invalidated %d states, want 2", removed)
+	}
+	if _, err := manager.Get(otherGroup); err != nil {
+		t.Fatalf("invalidation affected another group: %v", err)
+	}
+	if removed := manager.ClearGroup("group-b"); removed != 1 {
+		t.Fatalf("cleared %d states, want 1", removed)
+	}
+}
+
+func TestInputStateManagerConcurrentStarts(t *testing.T) {
+	manager := NewInputStateManager()
+	key := InputKey{GroupID: "group", UserID: "user"}
+	const attempts = 20
+	results := make(chan error, attempts)
+	var workers sync.WaitGroup
+
+	for index := 0; index < attempts; index++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			_, err := manager.Start(key, InputState{Operation: "title"})
+			results <- err
+		}()
+	}
+
+	workers.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		} else if !errors.Is(err, ErrInputAlreadyActive) {
+			t.Fatalf("unexpected start error: %v", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("got %d successful starts, want 1", successes)
+	}
+}
+
+func TestInputStateManagerOwnsAvailabilityEditor(t *testing.T) {
+	manager := NewInputStateManager()
+	key := InputKey{GroupID: "group", UserID: "user"}
+	state, err := manager.Start(key, InputState{Operation: "availability", SessionID: "session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = manager.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
+		if data != nil {
+			t.Fatal("new flow unexpectedly has data")
+		}
+
+		editor, err := NewAvailabilityEditor(nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := editor.SetTimeZone("UTC"); err != nil {
+			return nil, err
+		}
+
+		return editor, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := manager.Get(key)
+	if err != nil || snapshot.data != nil {
+		t.Fatalf("metadata snapshot exposed flow data: %+v, %v", snapshot, err)
+	}
+
+	snapshot.Step = "calendar"
+	state, err = manager.Update(key, state.FlowID, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slots, err := GenerateTimeSlots(LocalDate{2030, time.January, 1}, "UTC", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const attempts = 20
+	results := make(chan error, attempts)
+	var workers sync.WaitGroup
+	for index := 0; index < attempts; index++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			results <- manager.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
+				editor, ok := data.(*AvailabilityEditor)
+				if !ok {
+					return data, errors.New("missing availability editor")
+				}
+
+				if err := editor.ToggleSlot(slots[0], slots[0].StartUTC); err != nil {
+					return data, err
+				}
+
+				return editor, nil
+			})
+		}()
+	}
+	workers.Wait()
+	close(results)
+	for err := range results {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err = manager.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
+		editor, ok := data.(*AvailabilityEditor)
+		if !ok || editor.TimeZone() != "UTC" || len(editor.Ranges()) != 0 {
+			t.Errorf("editor lost or concurrent toggles were not serialized")
+		}
+
+		return data, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	err = manager.UpdateData(key, "outdated", func(data InputFlowData) (InputFlowData, error) {
+		called = true
+		return data, nil
+	})
+	if !errors.Is(err, ErrInputOutdated) || called {
+		t.Fatalf("outdated flow accessed data: %v", err)
+	}
+
+	if _, err := manager.Replace(key, state.FlowID, InputState{Operation: "rename"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
+		t.Fatal("old flow accessed replacement data")
+		return data, nil
+	}); !errors.Is(err, ErrInputOutdated) {
+		t.Fatalf("replaced flow data access = %v", err)
 	}
 }
