@@ -1,0 +1,465 @@
+package telegram
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/hekoh99/sync-up/internal/scheduling"
+)
+
+func TestGenerateTimeSlotsAcrossDateTransitions(t *testing.T) {
+	testCases := []struct {
+		name      string
+		date      LocalDate
+		zone      string
+		wantCount int
+	}{
+		{name: "ordinary date", date: LocalDate{2026, time.February, 1}, zone: "America/Toronto", wantCount: 48},
+		{name: "spring forward", date: LocalDate{2026, time.March, 8}, zone: "America/Toronto", wantCount: 46},
+		{name: "fall back", date: LocalDate{2026, time.November, 1}, zone: "America/Toronto", wantCount: 50},
+		{name: "half hour backward transition", date: LocalDate{2026, time.April, 5}, zone: "Australia/Lord_Howe", wantCount: 49},
+		{name: "half hour forward transition", date: LocalDate{2026, time.October, 4}, zone: "Australia/Lord_Howe", wantCount: 47},
+		{name: "midnight gap", date: LocalDate{1986, time.January, 1}, zone: "Asia/Kathmandu", wantCount: 47},
+		{name: "nonstandard remainder", date: LocalDate{1972, time.January, 7}, zone: "Africa/Monrovia", wantCount: 46},
+		{name: "skipped date", date: LocalDate{2011, time.December, 30}, zone: "Pacific/Apia", wantCount: 0},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			slots, err := GenerateTimeSlots(testCase.date, testCase.zone, time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(slots) != testCase.wantCount {
+				t.Fatalf("got %d slots, want %d", len(slots), testCase.wantCount)
+			}
+
+			location, err := time.LoadLocation(testCase.zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for index, slot := range slots {
+				if slot.StartUTC.Location() != time.UTC || slot.EndUTC.Location() != time.UTC ||
+					slot.EndUTC.Sub(slot.StartUTC) != 30*time.Minute {
+					t.Fatalf("slot %d is not a 30-minute UTC range: %+v", index, slot)
+				}
+
+				lastInstant := slot.EndUTC.Add(-time.Nanosecond).In(location)
+				if !isLocalDate(slot.LocalStart, testCase.date) || !isLocalDate(lastInstant, testCase.date) {
+					t.Fatalf("slot %d extends outside the requested date: %+v", index, slot)
+				}
+
+				if !slot.LocalStart.Equal(slot.StartUTC) || !slot.LocalEnd.Equal(slot.EndUTC) {
+					t.Fatalf("slot %d local instants differ from UTC: %+v", index, slot)
+				}
+
+				if index > 0 && slot.StartUTC.Before(slots[index-1].EndUTC) {
+					t.Fatalf("slot %d overlaps its predecessor", index)
+				}
+			}
+		})
+	}
+}
+
+func TestGenerateTimeSlotsDistinguishesRepeatedTimes(t *testing.T) {
+	date := LocalDate{2026, time.November, 1}
+	slots, err := GenerateTimeSlots(date, "America/Toronto", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var repeated []TimeSlot
+	for _, slot := range slots {
+		if slot.LocalStart.Hour() == 1 && slot.LocalStart.Minute() == 30 {
+			repeated = append(repeated, slot)
+		}
+	}
+
+	if len(repeated) != 2 {
+		t.Fatalf("got %d occurrences of 01:30, want 2", len(repeated))
+	}
+
+	_, firstOffset := repeated[0].LocalStart.Zone()
+	_, secondOffset := repeated[1].LocalStart.Zone()
+	if firstOffset != -4*60*60 || secondOffset != -5*60*60 ||
+		repeated[1].StartUTC.Sub(repeated[0].StartUTC) != time.Hour {
+		t.Fatalf("repeated times are not distinct: %+v", repeated)
+	}
+}
+
+func TestGenerateTimeSlotsAnchorsToFirstInstantOfLocalDate(t *testing.T) {
+	slots, err := GenerateTimeSlots(LocalDate{1986, time.January, 1}, "Asia/Kathmandu", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(slots) == 0 || slots[0].LocalStart.Hour() != 0 || slots[0].LocalStart.Minute() != 15 {
+		t.Fatalf("midnight transition produced incorrect first slot: %+v", slots)
+	}
+
+	last := slots[len(slots)-1]
+	if last.LocalEnd.Hour() != 23 || last.LocalEnd.Minute() != 45 {
+		t.Fatalf("incomplete final interval should be excluded: %+v", last)
+	}
+
+	future, err := GenerateTimeSlots(LocalDate{5000, time.January, 1}, "UTC", time.Time{})
+	if err != nil || len(future) != 48 {
+		t.Fatalf("future date = %d slots, %v; want 48 slots", len(future), err)
+	}
+}
+
+func TestGenerateTimeSlotsFiltersPastStartsWithoutShiftingGrid(t *testing.T) {
+	date := LocalDate{2026, time.June, 1}
+	now := time.Date(2026, time.June, 1, 10, 15, 0, 0, time.UTC)
+	slots, err := GenerateTimeSlots(date, "UTC", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantStart := time.Date(2026, time.June, 1, 10, 30, 0, 0, time.UTC)
+	if len(slots) != 27 || !slots[0].StartUTC.Equal(wantStart) {
+		t.Fatalf("first slot or count incorrect: %+v", slots)
+	}
+
+	slots, err = GenerateTimeSlots(date, "UTC", wantStart)
+	if err != nil || len(slots) != 27 || !slots[0].StartUTC.Equal(wantStart) {
+		t.Fatalf("slot at now should be selectable: %v, %v", slots, err)
+	}
+
+	slots, err = GenerateTimeSlots(date, "UTC", time.Date(2026, time.June, 2, 0, 0, 0, 0, time.UTC))
+	if err != nil || len(slots) != 0 {
+		t.Fatalf("past date = %v, %v; want no slots", slots, err)
+	}
+}
+
+func TestGenerateTimeSlotsValidatesInputsAndStorageRange(t *testing.T) {
+	testCases := []struct {
+		name string
+		date LocalDate
+		zone string
+		want error
+	}{
+		{name: "invalid day", date: LocalDate{2025, time.February, 29}, zone: "UTC", want: ErrInvalidLocalDate},
+		{name: "invalid month", date: LocalDate{2026, 13, 1}, zone: "UTC", want: ErrInvalidLocalDate},
+		{name: "empty zone", date: LocalDate{2026, 1, 1}, zone: "", want: ErrInvalidTimeZone},
+		{name: "server local zone", date: LocalDate{2026, 1, 1}, zone: "Local", want: ErrInvalidTimeZone},
+		{name: "unknown zone", date: LocalDate{2026, 1, 1}, zone: "Mars/Olympus", want: ErrInvalidTimeZone},
+		{name: "outside year", date: LocalDate{10000, 1, 1}, zone: "UTC", want: ErrDateOutOfRange},
+		{name: "UTC end outside storage", date: LocalDate{9999, 12, 31}, zone: "UTC", want: ErrDateOutOfRange},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, err := GenerateTimeSlots(testCase.date, testCase.zone, time.Time{})
+			if !errors.Is(err, testCase.want) {
+				t.Fatalf("got %v, want %v", err, testCase.want)
+			}
+		})
+	}
+}
+
+func isLocalDate(instant time.Time, date LocalDate) bool {
+	return instant.Year() == date.Year && instant.Month() == date.Month && instant.Day() == date.Day
+}
+
+func TestAvailabilityEditorPartialSlotEditingAndExactRemoval(t *testing.T) {
+	start := time.Date(2030, time.March, 1, 9, 10, 0, 0, time.UTC)
+	end := time.Date(2030, time.March, 1, 9, 50, 0, 0, time.UTC)
+	submission := &scheduling.AvailabilitySubmissionDTO{
+		UserID:   "user",
+		TimeZone: "UTC",
+		Ranges:   []scheduling.TimeRangeDTO{{Start: start, End: end}},
+	}
+
+	editor, err := NewAvailabilityEditor(submission)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	zone, availability, err := editor.Submission()
+	if err != nil || zone != "UTC" || !availability.Ranges()[0].Start().Equal(start) || !availability.Ranges()[0].End().Equal(end) {
+		t.Fatalf("unchanged editor lost original boundaries: %q, %v, %v", zone, availability.Ranges(), err)
+	}
+
+	date := LocalDate{Year: 2030, Month: time.March, Day: 1}
+	slots, err := GenerateTimeSlots(date, "UTC", time.Date(2030, time.March, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := slots[18]
+	second := slots[19]
+
+	state, err := editor.Selection(first)
+	if err != nil || state != SlotPartiallySelected {
+		t.Fatalf("first slot state = %v, %v; want partial", state, err)
+	}
+
+	if err := editor.ToggleSlot(first, first.StartUTC); err != nil {
+		t.Fatal(err)
+	}
+	ranges := editor.Ranges()
+	if len(ranges) != 1 || !ranges[0].Start().Equal(first.StartUTC) || !ranges[0].End().Equal(end) {
+		t.Fatalf("partial selection did not add the entire slot: %v", ranges)
+	}
+
+	if err := editor.ToggleSlot(first, first.StartUTC); err != nil {
+		t.Fatal(err)
+	}
+	ranges = editor.Ranges()
+	if len(ranges) != 1 || !ranges[0].Start().Equal(second.StartUTC) || !ranges[0].End().Equal(end) {
+		t.Fatalf("full slot removal changed other selected instants: %v", ranges)
+	}
+
+	if err := editor.RemoveRange(ranges[0]); err != nil {
+		t.Fatal(err)
+	}
+	if !editor.HadSubmission() || len(editor.Ranges()) != 0 {
+		t.Fatal("empty edit should retain the distinction from a new editor")
+	}
+	if _, _, err := editor.Submission(); !errors.Is(err, ErrEmptyAvailabilitySelection) {
+		t.Fatalf("empty editor returned %v; want empty editor error", err)
+	}
+	if err := editor.RemoveRange(ranges[0]); !errors.Is(err, ErrAvailabilityRangeNotFound) {
+		t.Fatalf("removing a missing range = %v", err)
+	}
+	if len(submission.Ranges) != 1 || !submission.Ranges[0].Start.Equal(start) || !submission.Ranges[0].End.Equal(end) {
+		t.Fatal("editor edits modified the source submission")
+	}
+}
+
+func TestAvailabilityEditorPreservesPastAndChangesTimeZone(t *testing.T) {
+	pastStart := time.Date(2029, time.January, 1, 9, 0, 0, 0, time.UTC)
+	pastEnd := pastStart.Add(15 * time.Minute)
+	futureStart := time.Date(2030, time.January, 1, 10, 0, 0, 0, time.UTC)
+	futureEnd := futureStart.Add(time.Hour)
+	editor, err := NewAvailabilityEditor(&scheduling.AvailabilitySubmissionDTO{
+		UserID:   "user",
+		TimeZone: "UTC",
+		Ranges: []scheduling.TimeRangeDTO{
+			{Start: pastStart, End: pastEnd},
+			{Start: futureStart, End: futureEnd},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := editor.SetTimeZone("Asia/Kathmandu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := editor.SetTimeZone("Local"); !errors.Is(err, ErrInvalidTimeZone) {
+		t.Fatalf("invalid time zone = %v", err)
+	}
+	if editor.TimeZone() != "Asia/Kathmandu" {
+		t.Fatal("invalid time zone changed the editor")
+	}
+
+	zone, availability, err := editor.Submission()
+	if err != nil || zone != "Asia/Kathmandu" {
+		t.Fatalf("submission = %s, %v", zone, err)
+	}
+	ranges := availability.Ranges()
+	if len(ranges) != 2 || !ranges[0].Start().Equal(pastStart) || !ranges[0].End().Equal(pastEnd) ||
+		!ranges[1].Start().Equal(futureStart) || !ranges[1].End().Equal(futureEnd) {
+		t.Fatalf("time zone change changed UTC ranges: %v", ranges)
+	}
+
+	pastSlots, err := GenerateTimeSlots(LocalDate{2029, time.January, 1}, "Asia/Kathmandu", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var partiallySelected TimeSlot
+	for _, slot := range pastSlots {
+		state, err := editor.Selection(slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state == SlotPartiallySelected {
+			partiallySelected = slot
+			break
+		}
+	}
+
+	if err := editor.ToggleSlot(partiallySelected, futureStart); !errors.Is(err, ErrPastAvailabilitySlot) {
+		t.Fatalf("adding a past partial slot = %v", err)
+	}
+	if !editor.Ranges()[0].Start().Equal(pastStart) || !editor.Ranges()[0].End().Equal(pastEnd) {
+		t.Fatal("rejected selection changed past availability")
+	}
+}
+
+func TestAvailabilityEditorMultiDateAndRepeatedDSTSlots(t *testing.T) {
+	editor, err := NewAvailabilityEditor(nil)
+	if err != nil || editor.HadSubmission() {
+		t.Fatalf("new editor = %v, %v", editor, err)
+	}
+	if err := editor.SetTimeZone("America/Toronto"); err != nil {
+		t.Fatal(err)
+	}
+
+	slots, err := GenerateTimeSlots(LocalDate{2026, time.November, 1}, "America/Toronto", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var repeated []TimeSlot
+	for _, slot := range slots {
+		if slot.LocalStart.Hour() == 1 && slot.LocalStart.Minute() == 30 {
+			repeated = append(repeated, slot)
+		}
+	}
+	if len(repeated) != 2 {
+		t.Fatal("expected two repeated slots")
+	}
+
+	for _, slot := range repeated {
+		if err := editor.ToggleSlot(slot, slot.StartUTC); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	nextDay, err := GenerateTimeSlots(LocalDate{2026, time.November, 2}, "America/Toronto", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := editor.ToggleSlot(nextDay[0], nextDay[0].StartUTC); err != nil {
+		t.Fatal(err)
+	}
+	if len(editor.Ranges()) != 3 {
+		t.Fatalf("distinct dates and repeated slots were not retained: %v", editor.Ranges())
+	}
+
+	if err := editor.ToggleSlot(repeated[0], repeated[0].StartUTC.Add(time.Hour)); err != nil {
+		t.Fatalf("removing a fully selected past slot: %v", err)
+	}
+	state, err := editor.Selection(repeated[1])
+	if err != nil || state != SlotFullySelected {
+		t.Fatalf("removing one repeated slot changed the other: %v, %v", state, err)
+	}
+
+	invalidSlot := repeated[1]
+	invalidSlot.StartUTC = invalidSlot.StartUTC.Add(time.Minute)
+	invalidSlot.EndUTC = invalidSlot.EndUTC.Add(time.Minute)
+	if err := editor.ToggleSlot(invalidSlot, invalidSlot.StartUTC); !errors.Is(err, ErrInvalidAvailabilitySlot) {
+		t.Fatalf("off-grid slot = %v", err)
+	}
+}
+
+func TestAvailabilityEditorMergesAndSplitsAcrossMidnight(t *testing.T) {
+	editor, err := NewAvailabilityEditor(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := editor.Submission(); !errors.Is(err, ErrEmptyAvailabilitySelection) {
+		t.Fatalf("new empty editor = %v", err)
+	}
+	if err := editor.SetTimeZone("UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	firstDate, err := GenerateTimeSlots(LocalDate{2030, time.January, 1}, "UTC", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondDate, err := GenerateTimeSlots(LocalDate{2030, time.January, 2}, "UTC", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selected := []TimeSlot{firstDate[47], secondDate[0], secondDate[1]}
+	for _, slot := range selected {
+		if err := editor.ToggleSlot(slot, slot.StartUTC); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ranges := editor.Ranges()
+	if len(ranges) != 1 || !ranges[0].Start().Equal(selected[0].StartUTC) || !ranges[0].End().Equal(selected[2].EndUTC) {
+		t.Fatalf("adjacent slots did not merge across midnight: %v", ranges)
+	}
+
+	if err := editor.ToggleSlot(selected[1], selected[1].StartUTC); err != nil {
+		t.Fatal(err)
+	}
+	ranges = editor.Ranges()
+	if len(ranges) != 2 || !ranges[0].Start().Equal(selected[0].StartUTC) ||
+		!ranges[0].End().Equal(selected[0].EndUTC) || !ranges[1].Start().Equal(selected[2].StartUTC) ||
+		!ranges[1].End().Equal(selected[2].EndUTC) {
+		t.Fatalf("removing a middle slot did not preserve both sides: %v", ranges)
+	}
+
+	ranges[0] = scheduling.TimeRange{}
+	if len(editor.Ranges()) != 2 || !editor.Ranges()[0].IsValid() {
+		t.Fatal("changing returned ranges modified the editor")
+	}
+}
+
+func TestAvailabilityEditorRejectsInvalidExistingSubmission(t *testing.T) {
+	start := time.Date(2030, time.January, 1, 9, 0, 0, 0, time.UTC)
+	for _, submission := range []scheduling.AvailabilitySubmissionDTO{
+		{UserID: "user", TimeZone: "UTC"},
+		{UserID: "user", TimeZone: "Local", Ranges: []scheduling.TimeRangeDTO{{Start: start, End: start.Add(time.Hour)}}},
+		{UserID: "user", TimeZone: "UTC", Ranges: []scheduling.TimeRangeDTO{{Start: start, End: start}}},
+	} {
+		if _, err := NewAvailabilityEditor(&submission); err == nil {
+			t.Fatalf("invalid submission accepted: %+v", submission)
+		}
+	}
+}
+
+func TestAvailabilityEditorSelectionAndToggleValidation(t *testing.T) {
+	editor, err := NewAvailabilityEditor(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	date := LocalDate{Year: 2030, Month: time.January, Day: 1}
+	slots, err := GenerateTimeSlots(date, "UTC", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := editor.Selection(slots[0]); !errors.Is(err, ErrInvalidTimeZone) {
+		t.Fatalf("selection without a time zone = %v", err)
+	}
+
+	if err := editor.SetTimeZone("UTC"); err != nil {
+		t.Fatal(err)
+	}
+
+	invalidSlot := slots[0]
+	invalidSlot.EndUTC = invalidSlot.StartUTC
+	if _, err := editor.Selection(invalidSlot); !errors.Is(err, ErrInvalidAvailabilitySlot) {
+		t.Fatalf("selection with empty interval = %v", err)
+	}
+
+	invalidSlot.EndUTC = invalidSlot.StartUTC.Add(15 * time.Minute)
+	if _, err := editor.Selection(invalidSlot); !errors.Is(err, ErrInvalidAvailabilitySlot) {
+		t.Fatalf("selection with wrong duration = %v", err)
+	}
+
+	offGridSlot := slots[0]
+	offGridSlot.StartUTC = offGridSlot.StartUTC.Add(time.Minute)
+	offGridSlot.EndUTC = offGridSlot.EndUTC.Add(time.Minute)
+	state, err := editor.Selection(offGridSlot)
+	if err != nil || state != SlotUnselected {
+		t.Fatalf("read-only selection = %v, %v; want unselected", state, err)
+	}
+
+	if err := editor.ToggleSlot(offGridSlot, offGridSlot.StartUTC); !errors.Is(err, ErrInvalidAvailabilitySlot) {
+		t.Fatalf("off-grid toggle = %v", err)
+	}
+
+	if err := editor.SetTimeZone("Asia/Kathmandu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := editor.ToggleSlot(slots[0], slots[0].StartUTC); !errors.Is(err, ErrInvalidAvailabilitySlot) {
+		t.Fatalf("stale slot after time zone change = %v", err)
+	}
+	if len(editor.Ranges()) != 0 {
+		t.Fatal("invalid interactions changed the editor")
+	}
+}

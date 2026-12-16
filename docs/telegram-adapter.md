@@ -385,7 +385,7 @@ Anchor consecutive 30-minute UTC slots to the beginning of the selected local da
 
 ### 8.5. Availability Editing
 
-The editing screen presents the user's current draft as a list of time ranges.
+The editing screen presents the user's current selection as a list of time ranges.
 
 Supported actions include:
 
@@ -399,9 +399,9 @@ Supported actions include:
 
 Existing submissions are loaded into the editing state when the user begins an editing flow.
 
-Preserve exact stored UTC ranges, including past and non-slot-aligned boundaries. Show slots as unselected, partially selected, or fully selected. Selecting a partial slot adds the entire slot; selecting a full slot removes that slot's interval. Allow exact removal of an existing range. New selections cannot start in the past. Time zone changes remain in the draft until final submission and preserve existing UTC instants.
+Preserve exact stored UTC ranges, including past and non-slot-aligned boundaries. Show slots as unselected, partially selected, or fully selected. Selecting a partial slot adds the entire slot; selecting a full slot removes that slot's interval. Allow exact removal of an existing range. New selections cannot start in the past. Time zone changes remain in the editor until final submission and preserve existing UTC instants.
 
-### 8.6. Draft State
+### 8.6. Editing State
 
 All intermediate editing changes are stored exclusively in the adapter's in-memory Conversation State.
 
@@ -409,9 +409,9 @@ No intermediate availability changes are written to Scheduling persistence.
 
 The complete availability replaces the existing submission only when the user explicitly submits it successfully.
 
-Cancellation, expiration, or Bot restart discards the draft without modifying the previously persisted submission.
+Cancellation, expiration, or Bot restart discards the editing state without modifying the previously persisted submission.
 
-Draft persistence and recovery are outside the initial implementation scope.
+Persistence and recovery of editing state are outside the initial implementation scope.
 
 ### 8.7. Withdrawal
 
@@ -551,7 +551,7 @@ Conversation State may include:
 - Input owner.
 - Selected time zone.
 - Selected local date.
-- Draft availability.
+- Temporary availability selection.
 - Pending confirmation details.
 - Related Telegram Message IDs.
 - Callback identifiers.
@@ -784,7 +784,7 @@ User-specific Callbacks become invalid when their associated state is completed,
 
 Telegram Callback Data must remain within the supported 1–64 byte limit.
 
-Large input payloads, draft availability, and complete conversation details are not embedded in Callback Data.
+Large input payloads, temporary availability selections, and complete conversation details are not embedded in Callback Data.
 
 Compact operation identifiers and temporary state references are used where appropriate.
 
@@ -921,7 +921,7 @@ Adapter persistence follows the existing database connection, migration, and tra
 The following data is not persisted:
 
 - Conversation State.
-- Draft availability.
+- Temporary availability selection.
 - User display-name cache.
 - Temporary Callback state.
 - In-memory processing queues.
@@ -1133,7 +1133,7 @@ The following features are outside the initial implementation scope:
 - User-specific message visibility mechanisms, subject to Telegram platform support.
 - Time zone recommendations based on previous Sessions.
 - Start-and-end range selection for bulk availability input.
-- Persistent availability drafts and draft recovery.
+- Persistent availability editing state and recovery.
 - Additional languages beyond English and Korean.
 - Individual notification preferences.
 - Permanent user profile storage.

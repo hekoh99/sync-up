@@ -133,12 +133,12 @@ Users can resolve valid time zones through city names or time zone IDs without r
 
 Each generated slot corresponds to an accurate UTC TimeRange on both ordinary dates and dates affected by DST transitions.
 
-### Task 04. Availability Draft Editing Model
+### Task 04. Availability Editing Model
 
 **Implementation**
 
-- Initialize an editing draft from existing Availability.
-- Support empty drafts for new submissions.
+- Initialize an editor from existing Availability.
+- Support an empty editor for new submissions.
 - Select and deselect slots across multiple dates.
 - Normalize adjacent and overlapping time ranges.
 - Preserve the exact UTC boundaries of existing TimeRanges.
@@ -148,9 +148,9 @@ Each generated slot corresponds to an accurate UTC TimeRange on both ordinary da
 - Support exact removal of an existing time range.
 - Preserve existing past ranges while preventing new selections in the past.
 - Preserve existing UTC TimeRanges when changing the display time zone.
-- Keep time zone changes in the draft until final submission; do not persist them through `UpdateTimeZone` during editing.
+- Keep time zone changes in the editor until final submission; do not persist them through `UpdateTimeZone` during editing.
 - Produce Availability suitable for final submission.
-- Distinguish an empty draft from explicit Availability withdrawal.
+- Distinguish an empty editor from explicit Availability withdrawal.
 
 **Completion Criteria**
 
@@ -453,7 +453,7 @@ A user can withdraw their Availability, and the submission is removed from SQLit
 - Distinguish unselected, partially selected, and fully selected slots.
 - Provide a summary screen for viewing and removing exact existing time ranges.
 - Preserve existing UTC TimeRanges when changing the time zone.
-- Support resuming, cancelling, and expiring drafts.
+- Support resuming, cancelling, and expiring availability editing.
 - Display a summary of selected time ranges before final submission.
 - Reject empty submissions and direct users to explicit withdrawal functionality.
 - Replace and persist the complete Availability through the Application.
@@ -650,7 +650,7 @@ The Bot handles transient API failures and graceful shutdown. Possible Update lo
 - Session creation, listing, title modification, and deletion.
 - Availability submission, editing, withdrawal, and viewing.
 - Preservation of existing non-slot-aligned TimeRanges.
-- Partial-slot selection and removal, past-only drafts, and cancellation after a draft time zone change.
+- Partial-slot selection and removal, past-only editing state, and cancellation after a temporary time zone change.
 - Time zone changes and DST transition handling.
 - Nonexistent local dates, incomplete day-end slots, and confirmation ranges with non-aligned exact ends.
 - Common availability queries and Session confirmation.
@@ -681,7 +681,7 @@ All essential functionality works together in the actual Telegram environment us
 - Group message interfaces visible exclusively to individual users.
 - Automatic time zone suggestions based on previous Sessions.
 - Bulk Availability input through direct start and end time selection.
-- Persistent input drafts.
+- Persistent input editing state.
 - Individual notification settings.
 - Persistent user profiles and complete chat membership rosters.
 - Perfect reconstruction of missed Telegram events.
@@ -706,8 +706,8 @@ All essential functionality works together in the actual Telegram environment us
 ### Phase 2. Telegram Adapter Foundation Components
 
 - [x] Task 02. Time Zone Search
-- [ ] Task 03. Local Date and Time Slot Generation
-- [ ] Task 04. Availability Draft Editing Model
+- [x] Task 03. Local Date and Time Slot Generation
+- [x] Task 04. Availability Editing Model
 - [ ] Task 05. User Input State Management
 - [ ] Task 06. Callback Identification and Validation
 - [ ] Task 07. Chat Identity and Settings Persistence
