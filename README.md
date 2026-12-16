@@ -27,6 +27,7 @@ choices remain part of adapter design.
 - [Function specification](docs/function-specification-doc.md): authoritative user-visible business policies.
 - [Domain rules](docs/domain-rules.md): implemented domain model, invariants, and validation boundaries.
 - [Application and repository specification](docs/service-layer-rules.md): implemented use cases, DTOs, persistence contracts, and adapter responsibilities.
+- [Time zone search data and attribution](internal/timezone/README.md): local GeoNames search and data sources.
 
 The function specification defines behavior. The Domain and Service documents
 explain how the core implements it; they do not introduce separate policies.
@@ -52,6 +53,25 @@ make dev
 Store local tokens and other secrets in environment variables or an ignored
 `.env` file. The application does not automatically load `.env` files.
 Use `make clean` to remove generated build artifacts.
+
+## Refreshing Time Zone Search Data
+
+Download `cities15000.zip`, `alternateNamesV2.zip`, `countryInfo.txt`, and
+`admin1CodesASCII.txt` from the [GeoNames data exports](https://download.geonames.org/export/dump/).
+From the project root, run the development utility with the downloaded paths:
+
+```sh
+go run ./tools/geonames \
+  -cities /path/to/cities15000.zip \
+  -alternates /path/to/alternateNamesV2.zip \
+  -countries /path/to/countryInfo.txt \
+  -regions /path/to/admin1CodesASCII.txt \
+  -output internal/timezone/data/geonames.json.gz
+```
+
+The utility uses the Go installation's time-zone database. Record the source
+hashes, download date, and Go version in the [data documentation](internal/timezone/README.md)
+when updating the bundle; it also contains the required GeoNames attribution.
 
 ## SQLite Persistence
 

@@ -22,6 +22,142 @@ func requireKind(t *testing.T, err error, kind scheduling.ErrorKind) {
 	}
 }
 
+func TestRecoveryTargetsAndSessionBoundDeparture(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "recovery.sqlite")
+	repository, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	meeting, _ := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{meeting})
+
+	for _, entry := range []struct {
+		id        string
+		groupID   string
+		confirmed bool
+		users     []string
+	}{
+		{id: "old", groupID: "group-a", users: []string{"z", "a"}},
+		{id: "empty", groupID: "group-b"},
+		{id: "history", groupID: "group-c", confirmed: true, users: []string{"former"}},
+	} {
+		session, err := scheduling.NewSession(entry.id, entry.groupID, "Meeting", "creator")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, userID := range entry.users {
+			if err := session.SubmitAvailability(userID, "UTC", availability); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if entry.confirmed {
+			if err := session.Confirm(meeting, start); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := repository.Create(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	repository, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "unused" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	targets, err := service.GetOpenSessionRecoveryTargets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(targets) != 2 || targets[0].GroupID != "group-a" || targets[0].SessionID != "old" ||
+		len(targets[0].SubmitterIDs) != 2 || targets[0].SubmitterIDs[0] != "a" || targets[0].SubmitterIDs[1] != "z" ||
+		targets[1].SessionID != "empty" || len(targets[1].SubmitterIDs) != 0 {
+		t.Fatalf("unexpected recovery targets: %+v", targets)
+	}
+
+	_, err = service.HandleMemberDepartureFromSession(ctx, "old", "other-group", "a")
+	requireKind(t, err, scheduling.Forbidden)
+
+	if err := service.DeleteSession(ctx, "old", "group-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	replacement, err := scheduling.NewSession("new", "group-a", "Replacement", "creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := replacement.SubmitAvailability("a", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.Create(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := service.HandleMemberDepartureFromSession(ctx, targets[0].SessionID, "group-a", "a")
+	if err != nil || removed {
+		t.Fatalf("deleted target result = %v, %v; want false, nil", removed, err)
+	}
+
+	stored, err := service.GetMyAvailability(ctx, "new", "group-a", "a")
+	if err != nil || stored == nil {
+		t.Fatalf("replacement submission was affected: %v", err)
+	}
+
+	replaced, err := service.SubmitAvailability(ctx, "new", "group-a", "b", "UTC", availability)
+	if err != nil || replaced {
+		t.Fatalf("new submission result = %v, %v; want false, nil", replaced, err)
+	}
+
+	replaced, err = service.SubmitAvailability(ctx, "new", "group-a", "b", "UTC", availability)
+	if err != nil || !replaced {
+		t.Fatalf("replacement result = %v, %v; want true, nil", replaced, err)
+	}
+
+	removed, err = service.HandleMemberDeparture(ctx, "group-a", "b")
+	if err != nil || !removed {
+		t.Fatalf("departure result = %v, %v; want true, nil", removed, err)
+	}
+
+	removed, err = service.HandleMemberDeparture(ctx, "group-a", "b")
+	if err != nil || removed {
+		t.Fatalf("repeated departure result = %v, %v; want false, nil", removed, err)
+	}
+
+	stored, err = service.GetMyAvailability(ctx, "new", "group-a", "a")
+	if err != nil || stored == nil {
+		t.Fatalf("repeated departure affected another submission: %v", err)
+	}
+
+	removed, err = service.HandleMemberDepartureFromSession(ctx, "history", "group-c", "former")
+	if err != nil || removed {
+		t.Fatalf("confirmed target result = %v, %v; want false, nil", removed, err)
+	}
+
+	stored, err = service.GetMyAvailability(ctx, "history", "group-c", "former")
+	if err != nil || stored == nil {
+		t.Fatalf("confirmed submission was affected: %v", err)
+	}
+}
+
 func TestRelationalPersistenceAndIsolation(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "schedule db.sqlite")
@@ -274,7 +410,7 @@ func TestServiceWithRelationalRepository(t *testing.T) {
 		meeting,
 	})
 
-	if err := service.SubmitAvailability(ctx, "id", "group", "a", "UTC", availability); err != nil {
+	if _, err := service.SubmitAvailability(ctx, "id", "group", "a", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1076,7 +1212,7 @@ func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
 	}
 	selected, _ := scheduling.NewTimeRange(now, now.Add(time.Hour))
 	availability, _ := scheduling.NewAvailability([]scheduling.TimeRange{selected})
-	if err := service.SubmitAvailability(ctx, created.SessionID, "group", "user", "UTC", availability); err != nil {
+	if _, err := service.SubmitAvailability(ctx, created.SessionID, "group", "user", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.ConfirmSession(ctx, created.SessionID, "group", selected); err != nil {
@@ -1087,7 +1223,7 @@ func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, userID := range []string{"user", "other"} {
-		if err := service.SubmitAvailability(ctx, current.SessionID, "group", userID, "UTC", availability); err != nil {
+		if _, err := service.SubmitAvailability(ctx, current.SessionID, "group", userID, "UTC", availability); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1103,10 +1239,10 @@ func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
 	if err != nil || mine != nil {
 		t.Fatalf("withdrawn submission: %+v, %v", mine, err)
 	}
-	if err := service.SubmitAvailability(ctx, current.SessionID, "group", "user", "Asia/Seoul", availability); err != nil {
+	if _, err := service.SubmitAvailability(ctx, current.SessionID, "group", "user", "Asia/Seoul", availability); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+	if _, err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
 		t.Fatal(err)
 	}
 	open, err = service.GetOpenSession(ctx, "group")
@@ -1129,7 +1265,7 @@ func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
 	if err != nil || open != nil {
 		t.Fatalf("deleted open session: %+v, %v", open, err)
 	}
-	if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+	if _, err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
 		t.Fatal(err)
 	}
 	var count int
