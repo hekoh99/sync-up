@@ -447,6 +447,7 @@ A user can withdraw their Availability, and the submission is removed from SQLit
 - Require time zone selection for new submissions.
 - Reuse the stored time zone when editing existing submissions.
 - Integrate city search and time zone changes.
+- Provide the GeoNames attribution and license information described by the search component where users can find it.
 - Provide local date selection and 30-minute slot selection.
 - Support Availability editing across multiple dates.
 - Distinguish unselected, partially selected, and fully selected slots.
@@ -704,7 +705,7 @@ All essential functionality works together in the actual Telegram environment us
 
 ### Phase 2. Telegram Adapter Foundation Components
 
-- [ ] Task 02. Time Zone Search
+- [x] Task 02. Time Zone Search
 - [ ] Task 03. Local Date and Time Slot Generation
 - [ ] Task 04. Availability Draft Editing Model
 - [ ] Task 05. User Input State Management
