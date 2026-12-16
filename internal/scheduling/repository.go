@@ -25,6 +25,11 @@ type SessionRepository interface {
 	// If no Open Session exists, it returns (nil, nil).
 	FindOpenByGroup(ctx context.Context, groupID string) (*Session, error)
 
+	// FindOpenSessionRecoveryTargets returns a consistent snapshot of all Open
+	// Sessions and their submitter IDs, including Sessions without submissions.
+	// Returned values are isolated from repository state.
+	FindOpenSessionRecoveryTargets(ctx context.Context) ([]OpenSessionRecoveryTarget, error)
+
 	// Delete permanently removes a Session and all its submissions atomically,
 	// regardless of status or scheduled dates. A missing ID returns NotFound.
 	// Deletion and concurrent updates must be equivalent to a valid sequential

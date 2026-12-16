@@ -40,6 +40,13 @@ type CommonAvailabilityDTO struct {
 	Ranges []TimeRangeDTO
 }
 
+// OpenSessionRecoveryTarget identifies one Open Session and its submitters.
+type OpenSessionRecoveryTarget struct {
+	GroupID      string
+	SessionID    string
+	SubmitterIDs []string
+}
+
 type GroupSessionsDTO struct {
 	Open      *OpenSessionSummaryDTO
 	Confirmed []ConfirmedSessionSummaryDTO

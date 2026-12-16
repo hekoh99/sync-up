@@ -234,6 +234,52 @@ func (r *Repository) FindOpenByGroup(ctx context.Context, groupID string) (*sche
 	return session, nil
 }
 
+func (r *Repository) FindOpenSessionRecoveryTargets(ctx context.Context) ([]scheduling.OpenSessionRecoveryTarget, error) {
+	const query = `
+		SELECT sessions.group_id, sessions.id, availability_submissions.user_id
+		FROM sessions
+		LEFT JOIN availability_submissions ON availability_submissions.session_id = sessions.id
+		WHERE sessions.status = ?
+		ORDER BY sessions.group_id, sessions.id, availability_submissions.user_id`
+
+	rows, err := r.readDB.QueryContext(ctx, query, scheduling.SessionOpen)
+	if err != nil {
+		return nil, repoError(scheduling.Internal, "sqlite.FindOpenSessionRecoveryTargets", "read recovery targets", err)
+	}
+	defer rows.Close()
+
+	targets := make([]scheduling.OpenSessionRecoveryTarget, 0)
+
+	for rows.Next() {
+		var groupID string
+		var sessionID string
+		var userID sql.NullString
+
+		if err := rows.Scan(&groupID, &sessionID, &userID); err != nil {
+			return nil, repoError(scheduling.Internal, "sqlite.FindOpenSessionRecoveryTargets", "read recovery target", err)
+		}
+
+		if len(targets) == 0 || targets[len(targets)-1].SessionID != sessionID {
+			targets = append(targets, scheduling.OpenSessionRecoveryTarget{
+				GroupID:      groupID,
+				SessionID:    sessionID,
+				SubmitterIDs: make([]string, 0),
+			})
+		}
+
+		if userID.Valid {
+			index := len(targets) - 1
+			targets[index].SubmitterIDs = append(targets[index].SubmitterIDs, userID.String)
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, repoError(scheduling.Internal, "sqlite.FindOpenSessionRecoveryTargets", "read recovery targets", err)
+	}
+
+	return targets, nil
+}
+
 func (r *Repository) Delete(ctx context.Context, id string) error {
 	return r.write(ctx, "sqlite.Delete", func(tx *gorm.DB) error {
 		result := tx.Where("id = ?", id).Delete(&sessionModel{})

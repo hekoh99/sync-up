@@ -59,7 +59,7 @@ The Update Dispatcher is responsible for:
 - Receiving and routing Telegram Updates.
 - Preserving processing order within each group.
 - Allowing concurrent processing across independent groups.
-- Preventing duplicate Update processing.
+- Preventing duplicate queued, running, and recently completed Updates within a bounded in-memory deduplication scope.
 - Managing processing queues and concurrency limits.
 
 ### 2.4. Persistence
@@ -203,7 +203,7 @@ After successful creation, the Bot displays the new Session's details.
 ### 6.2. Session Title
 
 - A title must not be empty.
-- The maximum title length is 50 characters.
+- For Telegram creation and renaming, trim surrounding whitespace and limit the resulting title to 50 Unicode code points. This is an adapter policy; existing longer titles remain readable and the Domain limit is unchanged.
 - Duplicate titles are allowed.
 - Sessions are identified internally by Session ID rather than title.
 - Only Open Sessions may be renamed.
@@ -214,7 +214,7 @@ The Session list includes all existing Sessions belonging to the group.
 
 The Open Session, if present, is displayed first.
 
-Confirmed Sessions follow the existing Application's upcoming-first ordering policy.
+Confirmed Sessions follow the Application's ordering: ongoing, upcoming, then past, including its ordering and tie-breaking rules within each category.
 
 Past Confirmed Sessions remain accessible.
 
@@ -362,6 +362,7 @@ Consecutive selected slots are merged into continuous time ranges.
 - Scheduling time ranges are represented and submitted as UTC instants.
 
 Past availability already stored in Scheduling remains subject to the existing Application policies.
+SQLite accepts persisted UTC years 0000 through 9999; inputs outside this storage range require an appropriate error even though the adapter imposes no arbitrary scheduling window.
 
 ### 8.4. Daylight Saving Time
 
@@ -380,6 +381,8 @@ The slot generation logic must account for changes other than standard one-hour 
 
 Only valid selectable time intervals are presented.
 
+Anchor consecutive 30-minute UTC slots to the beginning of the selected local date's actual UTC interval. A nonexistent local date is unavailable; omit any remainder that cannot form a complete slot within that date.
+
 ### 8.5. Availability Editing
 
 The editing screen presents the user's current draft as a list of time ranges.
@@ -395,6 +398,8 @@ Supported actions include:
 - Cancel editing.
 
 Existing submissions are loaded into the editing state when the user begins an editing flow.
+
+Preserve exact stored UTC ranges, including past and non-slot-aligned boundaries. Show slots as unselected, partially selected, or fully selected. Selecting a partial slot adds the entire slot; selecting a full slot removes that slot's interval. Allow exact removal of an existing range. New selections cannot start in the past. Time zone changes remain in the draft until final submission and preserve existing UTC instants.
 
 ### 8.6. Draft State
 
@@ -443,6 +448,8 @@ Where the Application supports a minimum-duration query parameter, the adapter e
 Only valid intervals that support the applicable time selection policy are offered for confirmation.
 
 The 30-minute restriction is an adapter input and presentation policy, not an additional Scheduling Domain invariant.
+
+Confirmation requires a duration of at least 30 minutes. The user may select the entire common range without rounding. For a partial selection, boundaries are spaced 30 minutes apart from the exact start of the common range, with its exact end also available; the selected range must still satisfy the minimum duration.
 
 ### 9.3. Result Presentation
 
@@ -599,6 +606,8 @@ Examples:
 
 Usernames and display names are not used as unique identifiers.
 
+The GroupID is derived from the initially observed Chat ID and remains immutable. The current Telegram Chat ID is stored separately and used for API requests. Both basic Groups and Supergroups use this model.
+
 The actual user interacting with a Callback is identified through the CallbackQuery sender information.
 
 ### 12.2. Membership Verification
@@ -696,9 +705,7 @@ Duplicate Updates are identified using Telegram Update IDs.
 
 Operations should be idempotent where practical.
 
-A delayed departure event must not remove availability submitted after the user has rejoined.
-
-The adapter considers event ordering and current membership information when processing delayed or potentially stale events.
+Normally received events are processed sequentially with group interactions. When freshness or ordering is uncertain following a failure, check current membership before applying a departure: preserve the submission if the user is currently a member, and do not infer departure from a failed lookup. This protects post-rejoin submissions but can preserve an older submission when historical events cannot be reconstructed.
 
 ### 13.6. Reconciliation and Recovery
 
@@ -715,6 +722,8 @@ Submissions belonging to users who are confirmed to have left the group are remo
 A temporary membership lookup failure is not treated as evidence of departure.
 
 Reconciliation must not modify Confirmed Sessions.
+
+Recovery is serialized through the same group execution path as requests and targets the specific inspected Session ID. Scheduling access remains gated per group until recovery and required Bot permissions are verified, including after startup, re-addition, and administrator privilege restoration. Retry transient failures without blocking the group executor while waiting. A missing mapping or an unverified permission does not establish readiness.
 
 ### 13.7. Recovery Limitations
 
@@ -929,6 +938,8 @@ Existing Sessions and group settings must remain accessible following migration.
 
 The migration must not create an unrelated scheduling group or invalidate the immutable GroupID of existing Sessions.
 
+Process observed migration messages in reception order, update the mapping before admitting subsequent work, and route old queued and new work through the same GroupID. Retain enough identity information to handle repeated old- or new-Chat-ID migration messages idempotently; reject mapping conflicts without merging groups. Queued work uses the current Chat ID for API requests. Automatic recovery of missed migration events is out of scope.
+
 ## 18. Telegram Library and Update Reception
 
 ### 18.1. Library
@@ -952,6 +963,8 @@ The initial deployment uses a single Bot process.
 A public webhook endpoint is not required.
 
 The Update reception mechanism must deliver Updates to the dispatcher in an order compatible with group-level sequential processing.
+
+Advance the polling offset after successful queue admission without skipping earlier unadmitted Updates, and apply backpressure when the bounded queue is full. Verify that the selected library supports this behavior or adapt the reception mechanism. Queued and running Update IDs are retained in deduplication state; completed IDs have a bounded in-memory retention. Abnormal termination can lose admitted work or cause re-execution, and deduplication does not survive restart. No durable update tracking or exactly-once processing is provided.
 
 ## 19. Update Processing and Concurrency
 
@@ -1036,6 +1049,8 @@ Scheduling Application errors are translated into appropriate localized user-fac
 
 Internal implementation details and sensitive error information are not exposed to users.
 
+Inaccessible and nonexistent Session targets receive the same user-facing response. Other authorization failures may be distinguished where appropriate.
+
 ### 20.2. Telegram API Errors
 
 Telegram API errors are handled separately from Scheduling Application errors.
@@ -1099,6 +1114,8 @@ The shutdown process follows this general sequence:
 3. Release adapter processing resources.
 4. Discard temporary Conversation State.
 5. Close database connections.
+
+Allow up to 30 seconds for draining, then cancel remaining work and discard queued requests. Previously acknowledged work discarded at timeout may be lost. Cancellation does not establish whether an in-flight commit succeeded; wait for workers to stop before closing their database connections.
 
 ### 21.5. Initial Deployment
 
