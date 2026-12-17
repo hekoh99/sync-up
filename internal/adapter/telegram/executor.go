@@ -1,0 +1,201 @@
+package telegram
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"github.com/go-telegram/bot/models"
+)
+
+var ErrExecutorStopped = errors.New("telegram executor stopped")
+
+// updateExecutor bounds admitted work and runs one update per group at a time.
+type updateExecutor struct {
+	mutex       sync.Mutex
+	queues      map[string][]*models.Update
+	ready       []string
+	inFlight    map[int64]bool
+	recent      map[int64]bool
+	recentOrder []int64
+	capacity    int
+	recentLimit int
+	stopping    bool
+	aborted     bool
+	changed     chan struct{}
+
+	workContext context.Context
+	cancelWork  context.CancelFunc
+	workers     sync.WaitGroup
+	handle      func(context.Context, string, *models.Update)
+}
+
+func newUpdateExecutor(
+	workerCount, capacity, recentLimit int,
+	handle func(context.Context, string, *models.Update),
+) *updateExecutor {
+	workContext, cancelWork := context.WithCancel(context.Background())
+	executor := &updateExecutor{
+		queues:      make(map[string][]*models.Update),
+		inFlight:    make(map[int64]bool),
+		recent:      make(map[int64]bool),
+		capacity:    capacity,
+		recentLimit: recentLimit,
+		changed:     make(chan struct{}),
+		workContext: workContext,
+		cancelWork:  cancelWork,
+		handle:      handle,
+	}
+
+	for index := 0; index < workerCount; index++ {
+		executor.workers.Add(1)
+		go executor.runWorker()
+	}
+
+	return executor
+}
+
+func (executor *updateExecutor) submit(ctx context.Context, groupID string, update *models.Update) error {
+	for {
+		executor.mutex.Lock()
+		if err := ctx.Err(); err != nil {
+			executor.mutex.Unlock()
+			return err
+		}
+		if executor.stopping {
+			executor.mutex.Unlock()
+			return ErrExecutorStopped
+		}
+		if executor.inFlight[update.ID] || executor.recent[update.ID] {
+			executor.mutex.Unlock()
+			return nil
+		}
+
+		if len(executor.inFlight) < executor.capacity {
+			if _, exists := executor.queues[groupID]; !exists {
+				executor.ready = append(executor.ready, groupID)
+			}
+			executor.queues[groupID] = append(executor.queues[groupID], update)
+			executor.inFlight[update.ID] = true
+			executor.notifyLocked()
+			executor.mutex.Unlock()
+			return nil
+		}
+
+		changed := executor.changed
+		executor.mutex.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+func (executor *updateExecutor) runWorker() {
+	defer executor.workers.Done()
+
+	for {
+		executor.mutex.Lock()
+		if executor.aborted || (executor.stopping && len(executor.inFlight) == 0) {
+			executor.mutex.Unlock()
+			return
+		}
+
+		if len(executor.ready) == 0 {
+			changed := executor.changed
+			executor.mutex.Unlock()
+			<-changed
+			continue
+		}
+
+		groupID := executor.ready[0]
+		executor.ready[0] = ""
+		executor.ready = executor.ready[1:]
+		queue := executor.queues[groupID]
+		update := queue[0]
+		queue[0] = nil
+		// Keep the group in queues while its worker owns the update, even if
+		// nothing is pending. New submissions then wait for finish to make the
+		// group ready again instead of starting a second worker for the group.
+		executor.queues[groupID] = queue[1:]
+		executor.mutex.Unlock()
+
+		executor.handle(executor.workContext, groupID, update)
+		executor.finish(groupID, update.ID)
+	}
+}
+
+func (executor *updateExecutor) finish(groupID string, updateID int64) {
+	executor.mutex.Lock()
+	defer executor.mutex.Unlock()
+
+	delete(executor.inFlight, updateID)
+	executor.recent[updateID] = true
+	executor.recentOrder = append(executor.recentOrder, updateID)
+	if len(executor.recentOrder) > executor.recentLimit {
+		delete(executor.recent, executor.recentOrder[0])
+		executor.recentOrder = executor.recentOrder[1:]
+	}
+
+	if !executor.aborted && len(executor.queues[groupID]) > 0 {
+		executor.ready = append(executor.ready, groupID)
+	} else {
+		delete(executor.queues, groupID)
+	}
+
+	executor.notifyLocked()
+}
+
+// shutdown stops admissions and drains accepted work until the deadline. On
+// timeout it cancels running work, discards queued work, and waits for workers.
+func (executor *updateExecutor) shutdown(ctx context.Context) error {
+	executor.mutex.Lock()
+	executor.stopping = true
+	executor.notifyLocked()
+
+	for len(executor.inFlight) > 0 {
+		changed := executor.changed
+		executor.mutex.Unlock()
+
+		select {
+		case <-changed:
+			executor.mutex.Lock()
+		case <-ctx.Done():
+			executor.mutex.Lock()
+			if len(executor.inFlight) == 0 {
+				executor.mutex.Unlock()
+				executor.workers.Wait()
+				executor.cancelWork()
+				return nil
+			}
+
+			executor.aborted = true
+			for groupID, queue := range executor.queues {
+				for _, update := range queue {
+					delete(executor.inFlight, update.ID)
+				}
+				delete(executor.queues, groupID)
+			}
+			executor.ready = nil
+			executor.notifyLocked()
+			executor.mutex.Unlock()
+
+			executor.cancelWork()
+			executor.workers.Wait()
+			return ctx.Err()
+		}
+	}
+
+	executor.mutex.Unlock()
+	executor.workers.Wait()
+	executor.cancelWork()
+	return nil
+}
+
+// notifyLocked broadcasts a state change without a blocking channel operation.
+func (executor *updateExecutor) notifyLocked() {
+	close(executor.changed)
+	executor.changed = make(chan struct{})
+}

@@ -1,11 +1,22 @@
 package telegram
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-telegram/bot"
+	"github.com/go-telegram/bot/models"
 	"github.com/hekoh99/sync-up/internal/scheduling"
 )
 
@@ -743,5 +754,570 @@ func TestInputStateManagerOwnsAvailabilityEditor(t *testing.T) {
 		return data, nil
 	}); !errors.Is(err, ErrInputOutdated) {
 		t.Fatalf("replaced flow data access = %v", err)
+	}
+}
+
+type testRuntimeChats struct {
+	mutex  sync.Mutex
+	groups map[int64]ChatGroup
+}
+
+func (repository *testRuntimeChats) RegisterChat(ctx context.Context, chatID int64) (ChatGroup, error) {
+	repository.mutex.Lock()
+	defer repository.mutex.Unlock()
+
+	if group, ok := repository.groups[chatID]; ok {
+		return group, nil
+	}
+	group := ChatGroup{GroupID: "telegram:" + strconv.FormatInt(chatID, 10), CurrentChatID: chatID}
+	repository.groups[chatID] = group
+	return group, nil
+}
+
+func (repository *testRuntimeChats) FindByChatID(ctx context.Context, chatID int64) (ChatGroup, error) {
+	repository.mutex.Lock()
+	defer repository.mutex.Unlock()
+
+	group, ok := repository.groups[chatID]
+	if !ok {
+		return ChatGroup{}, ErrChatNotFound
+	}
+	return group, nil
+}
+
+func (repository *testRuntimeChats) FindByGroupID(ctx context.Context, groupID string) (ChatGroup, error) {
+	repository.mutex.Lock()
+	defer repository.mutex.Unlock()
+
+	for _, group := range repository.groups {
+		if group.GroupID == groupID {
+			return group, nil
+		}
+	}
+	return ChatGroup{}, ErrChatNotFound
+}
+
+func (repository *testRuntimeChats) MigrateChat(ctx context.Context, oldChatID, newChatID int64) (ChatGroup, error) {
+	repository.mutex.Lock()
+	defer repository.mutex.Unlock()
+
+	group, ok := repository.groups[oldChatID]
+	if !ok {
+		return ChatGroup{}, ErrChatNotFound
+	}
+	if existing, ok := repository.groups[newChatID]; ok && existing.GroupID != group.GroupID {
+		return ChatGroup{}, ErrChatMappingConflict
+	}
+	if group.CurrentChatID != oldChatID && group.CurrentChatID != newChatID {
+		return ChatGroup{}, ErrChatMappingConflict
+	}
+	group.CurrentChatID = newChatID
+	repository.groups[oldChatID] = group
+	repository.groups[newChatID] = group
+	return group, nil
+}
+
+func (*testRuntimeChats) SetLanguage(context.Context, string, Language) error { return nil }
+func (*testRuntimeChats) SetNotificationMode(context.Context, string, NotificationMode) error {
+	return nil
+}
+
+func TestUpdateExecutorOrderingBackpressureAndDeduplication(t *testing.T) {
+	started := make(chan int64, 8)
+	releaseFirst := make(chan struct{})
+	releaseOther := make(chan struct{})
+	executor := newUpdateExecutor(2, 3, 4, func(ctx context.Context, groupID string, update *models.Update) {
+		started <- update.ID
+		switch update.ID {
+		case 1:
+			<-releaseFirst
+		case 3:
+			<-releaseOther
+		}
+	})
+
+	ctx := context.Background()
+	if err := executor.submit(ctx, "a", &models.Update{ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitUpdateID(t, started); got != 1 {
+		t.Fatalf("first update = %d", got)
+	}
+	if err := executor.submit(ctx, "a", &models.Update{ID: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.submit(ctx, "b", &models.Update{ID: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitUpdateID(t, started); got != 3 {
+		t.Fatalf("independent group did not progress: %d", got)
+	}
+
+	if err := executor.submit(ctx, "a", &models.Update{ID: 1}); err != nil {
+		t.Fatalf("duplicate should not block on capacity: %v", err)
+	}
+	admission := make(chan error, 1)
+	go func() { admission <- executor.submit(ctx, "c", &models.Update{ID: 4}) }()
+	select {
+	case err := <-admission:
+		t.Fatalf("full executor did not apply backpressure: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseOther)
+	select {
+	case err := <-admission:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("admission did not resume")
+	}
+	if got := awaitUpdateID(t, started); got != 4 {
+		t.Fatalf("update %d ran while group a was blocked", got)
+	}
+
+	close(releaseFirst)
+	if got := awaitUpdateID(t, started); got != 2 {
+		t.Fatalf("group a order = %d", got)
+	}
+	shutdownContext, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := executor.shutdown(shutdownContext); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-started:
+		t.Fatalf("duplicate was processed: %d", got)
+	default:
+	}
+	if len(executor.queues) != 0 || len(executor.inFlight) != 0 {
+		t.Fatal("executor retained inactive group resources")
+	}
+}
+
+func TestUpdateExecutorShutdownCancelsAndDiscards(t *testing.T) {
+	started := make(chan int64, 2)
+	executor := newUpdateExecutor(1, 2, 2, func(ctx context.Context, groupID string, update *models.Update) {
+		started <- update.ID
+		<-ctx.Done()
+	})
+	if err := executor.submit(context.Background(), "group", &models.Update{ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	awaitUpdateID(t, started)
+	if err := executor.submit(context.Background(), "group", &models.Update{ID: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	shutdownContext, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := executor.shutdown(shutdownContext); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown = %v", err)
+	}
+	select {
+	case updateID := <-started:
+		t.Fatalf("discarded update ran: %d", updateID)
+	default:
+	}
+	if err := executor.submit(context.Background(), "group", &models.Update{ID: 3}); !errors.Is(err, ErrExecutorStopped) {
+		t.Fatalf("admission after shutdown = %v", err)
+	}
+}
+
+func awaitUpdateID(t *testing.T, updates <-chan int64) int64 {
+	t.Helper()
+	select {
+	case updateID := <-updates:
+		return updateID
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for update")
+		return 0
+	}
+}
+
+func TestOrderedPollingAdmissionAndMigration(t *testing.T) {
+	requests := make(chan int64, 4)
+	firstBatch := `{"ok":true,"result":[
+		{"update_id":3,"message":{"message_id":3,"date":1,"chat":{"id":-1011,"type":"supergroup"},"migrate_from_chat_id":-11}},
+		{"update_id":1,"message":{"message_id":1,"date":1,"chat":{"id":-11,"type":"group"},"text":"ordinary conversation"}},
+		{"update_id":2,"message":{"message_id":2,"date":1,"chat":{"id":-11,"type":"group"},"migrate_to_chat_id":-1011}},
+		{"update_id":4,"callback_query":{"id":"callback-1","from":{"id":10,"is_bot":false,"first_name":"User"},"chat_instance":"chat","data":"old","message":{"message_id":4,"date":1,"chat":{"id":-1011,"type":"supergroup"}}}}
+	]}`
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Offset         int64    `json:"offset"`
+			AllowedUpdates []string `json:"allowed_updates"`
+		}
+		decoder := json.NewDecoder(request.Body)
+		if err := decoder.Decode(&payload); err != nil {
+			t.Errorf("decode polling request: %v", err)
+			return
+		}
+		requests <- payload.Offset
+		if len(payload.AllowedUpdates) != 4 {
+			t.Errorf("required update types not configured: %v", payload.AllowedUpdates)
+		}
+		if payload.Offset == 0 {
+			_, _ = io.WriteString(writer, firstBatch)
+			return
+		}
+		<-request.Context().Done()
+	}))
+	defer server.Close()
+
+	chats := &testRuntimeChats{groups: make(map[int64]ChatGroup)}
+	runtime := &Runtime{
+		chats:  chats,
+		poller: &updatePoller{client: server.Client(), endpoint: server.URL},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	started := make(chan int64, 4)
+	groupIDs := make(chan string, 4)
+	release := make(chan struct{})
+	executor := newUpdateExecutor(1, 1, 4, func(ctx context.Context, groupID string, update *models.Update) {
+		groupIDs <- groupID
+		started <- update.ID
+		if update.ID == 2 {
+			<-release
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- runtime.receive(ctx, executor) }()
+
+	if offset := awaitUpdateID(t, requests); offset != 0 {
+		t.Fatalf("initial offset = %d", offset)
+	}
+	if updateID := awaitUpdateID(t, started); updateID != 2 {
+		t.Fatalf("first admitted update = %d", updateID)
+	}
+	if groupID := <-groupIDs; groupID != "telegram:-11" {
+		t.Fatalf("migration used group %q", groupID)
+	}
+	select {
+	case offset := <-requests:
+		t.Fatalf("polling advanced to %d before queue admission", offset)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(release)
+	for _, expected := range []int64{3, 4} {
+		if updateID := awaitUpdateID(t, started); updateID != expected {
+			t.Fatalf("got update %d, want %d", updateID, expected)
+		}
+		if groupID := <-groupIDs; groupID != "telegram:-11" {
+			t.Fatalf("update %d used group %q", expected, groupID)
+		}
+	}
+	if offset := awaitUpdateID(t, requests); offset != 5 {
+		t.Fatalf("next polling offset = %d, want 5", offset)
+	}
+
+	group, err := chats.FindByChatID(ctx, -11)
+	if err != nil || group.CurrentChatID != -1011 {
+		t.Fatalf("migrated mapping = %+v, %v", group, err)
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("polling cancellation = %v", err)
+	}
+	shutdownContext, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	if err := executor.shutdown(shutdownContext); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDevelopmentRuntimeResponsesUseTelegramClient(t *testing.T) {
+	requests := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if err := request.ParseMultipartForm(1024 * 1024); err != nil {
+			t.Errorf("parse telegram request: %v", err)
+			return
+		}
+		if strings.HasSuffix(request.URL.Path, "/answerCallbackQuery") {
+			requests <- "callback:" + request.FormValue("callback_query_id")
+			_, _ = io.WriteString(writer, `{"ok":true,"result":true}`)
+			return
+		}
+		if strings.HasSuffix(request.URL.Path, "/sendMessage") {
+			requests <- "message:" + request.FormValue("chat_id")
+			_, _ = io.WriteString(writer, `{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":42,"type":"private"}}}`)
+		}
+	}))
+	defer server.Close()
+
+	messenger, err := bot.New("1:test", bot.WithSkipGetMe(), bot.WithServerURL(server.URL), bot.WithHTTPClient(time.Second, server.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{messenger: messenger, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	runtime.handleUpdate(context.Background(), "callback:query", &models.Update{
+		CallbackQuery: &models.CallbackQuery{ID: "query"},
+	})
+	runtime.handleUpdate(context.Background(), "private:42", &models.Update{
+		Message: &models.Message{Chat: models.Chat{ID: 42, Type: models.ChatTypePrivate}, Text: "/start"},
+	})
+
+	for _, expected := range []string{"callback:query", "message:42"} {
+		select {
+		case request := <-requests:
+			if request != expected {
+				t.Fatalf("request = %q, want %q", request, expected)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("telegram API request was not made")
+		}
+	}
+}
+
+func TestPollingStopsAtConflictingMigration(t *testing.T) {
+	requests := make(chan int64, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Offset int64 `json:"offset"`
+		}
+		decoder := json.NewDecoder(request.Body)
+		if err := decoder.Decode(&payload); err != nil {
+			t.Errorf("decode polling request: %v", err)
+			return
+		}
+		requests <- payload.Offset
+		_, _ = io.WriteString(writer, `{"ok":true,"result":[
+			{"update_id":1,"message":{"message_id":1,"date":1,"chat":{"id":42,"type":"private"},"text":"/start"}},
+			{"update_id":2,"message":{"message_id":2,"date":1,"chat":{"id":-1,"type":"group"},"migrate_to_chat_id":-2}},
+			{"update_id":3,"message":{"message_id":3,"date":1,"chat":{"id":43,"type":"private"},"text":"/start"}}
+		]}`)
+	}))
+	defer server.Close()
+
+	chats := &testRuntimeChats{groups: make(map[int64]ChatGroup)}
+	if _, err := chats.RegisterChat(context.Background(), -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chats.RegisterChat(context.Background(), -2); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	runtime := &Runtime{
+		chats:  chats,
+		poller: &updatePoller{client: server.Client(), endpoint: server.URL},
+		logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	processed := make(chan int64, 2)
+	executor := newUpdateExecutor(1, 2, 4, func(ctx context.Context, groupID string, update *models.Update) {
+		processed <- update.ID
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := runtime.receive(ctx, executor)
+	if !errors.Is(err, ErrChatMappingConflict) {
+		t.Fatalf("conflicting migration = %v", err)
+	}
+	if !strings.Contains(logs.String(), "telegram migration mapping failed") {
+		t.Fatal("migration failure was not clearly logged")
+	}
+	if offset := awaitUpdateID(t, requests); offset != 0 {
+		t.Fatalf("initial polling offset = %d", offset)
+	}
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if updateID := awaitUpdateID(t, processed); updateID != 1 {
+		t.Fatalf("previously admitted update = %d", updateID)
+	}
+	if len(processed) != 0 || len(requests) != 0 {
+		t.Fatal("polling or processing advanced past the failed migration")
+	}
+}
+
+func TestPollingRateLimitDoesNotExposeToken(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(writer, `{"ok":false,"error_code":429,"description":"secret-token","parameters":{"retry_after":3}}`)
+	}))
+	defer server.Close()
+
+	poller := &updatePoller{client: server.Client(), endpoint: server.URL + "/secret-token"}
+	_, err := poller.getUpdates(context.Background(), 0)
+	var apiError *pollingError
+	if !errors.As(err, &apiError) || apiError.status != 429 || apiError.retryAfter != 3*time.Second {
+		t.Fatalf("rate limit error = %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-token") {
+		t.Fatal("polling error exposed a token")
+	}
+}
+
+func TestRuntimeRunWithTelegramHTTP(t *testing.T) {
+	responses := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch {
+		case strings.HasSuffix(request.URL.Path, "/getUpdates"):
+			var payload struct {
+				Offset int64 `json:"offset"`
+			}
+			decoder := json.NewDecoder(request.Body)
+			if err := decoder.Decode(&payload); err != nil {
+				t.Errorf("decode polling request: %v", err)
+				return
+			}
+			if payload.Offset == 0 {
+				_, _ = io.WriteString(writer, `{"ok":true,"result":[
+					{"update_id":1,"message":{"message_id":1,"date":1,"chat":{"id":-10,"type":"group"},"text":"/start"}},
+					{"update_id":2,"message":{"message_id":2,"date":1,"chat":{"id":42,"type":"private"},"text":"/start"}},
+					{"update_id":3,"callback_query":{"id":"query","from":{"id":10,"is_bot":false,"first_name":"User"},"chat_instance":"chat","data":"old","message":{"message_id":3,"date":1,"chat":{"id":-10,"type":"group"}}}}
+				]}`)
+				return
+			}
+			<-request.Context().Done()
+		case strings.HasSuffix(request.URL.Path, "/answerCallbackQuery"):
+			responses <- "callback"
+			_, _ = io.WriteString(writer, `{"ok":true,"result":true}`)
+		case strings.HasSuffix(request.URL.Path, "/sendMessage"):
+			if err := request.ParseMultipartForm(1024 * 1024); err != nil {
+				t.Errorf("parse telegram request: %v", err)
+				return
+			}
+			responses <- "message:" + request.FormValue("chat_id")
+			_, _ = io.WriteString(writer, `{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":42,"type":"private"}}}`)
+		}
+	}))
+	defer server.Close()
+
+	messenger, err := bot.New("1:test", bot.WithSkipGetMe(), bot.WithServerURL(server.URL), bot.WithHTTPClient(time.Second, server.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chats := &testRuntimeChats{groups: make(map[int64]ChatGroup)}
+	runtime := &Runtime{
+		chats:     chats,
+		messenger: messenger,
+		poller:    &updatePoller{client: server.Client(), endpoint: server.URL + "/getUpdates"},
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- runtime.Run(ctx) }()
+
+	received := make(map[string]bool)
+	for index := 0; index < 2; index++ {
+		select {
+		case response := <-responses:
+			received[response] = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("development runtime did not send expected responses")
+		}
+	}
+	if !received["callback"] || !received["message:42"] {
+		t.Fatalf("unexpected runtime responses: %v", received)
+	}
+
+	cancel()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("runtime shutdown: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runtime did not shut down")
+	}
+
+	select {
+	case response := <-responses:
+		t.Fatalf("group scheduling response was exposed prematurely: %s", response)
+	default:
+	}
+}
+
+func TestUpdateExecutorRecentDeduplicationIsBounded(t *testing.T) {
+	started := make(chan int64, 4)
+	releaseSecond := make(chan struct{})
+	executor := newUpdateExecutor(1, 1, 1, func(ctx context.Context, groupID string, update *models.Update) {
+		started <- update.ID
+		if update.ID == 2 {
+			<-releaseSecond
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := executor.submit(ctx, "group", &models.Update{ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitUpdateID(t, started); got != 1 {
+		t.Fatalf("first update = %d", got)
+	}
+	if err := executor.submit(ctx, "group", &models.Update{ID: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitUpdateID(t, started); got != 2 {
+		t.Fatalf("second update = %d", got)
+	}
+	if err := executor.submit(ctx, "group", &models.Update{ID: 1}); err != nil {
+		t.Fatalf("recent duplicate was not suppressed: %v", err)
+	}
+
+	close(releaseSecond)
+	if err := executor.submit(ctx, "group", &models.Update{ID: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitUpdateID(t, started); got != 3 {
+		t.Fatalf("third update = %d", got)
+	}
+	if err := executor.submit(ctx, "group", &models.Update{ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitUpdateID(t, started); got != 1 {
+		t.Fatalf("evicted update did not run again: %d", got)
+	}
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRateLimitRetryIsBounded(t *testing.T) {
+	attempts := 0
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	err := retryRateLimit(ctx, func() error {
+		attempts++
+		if attempts == 1 {
+			return &bot.TooManyRequestsError{RetryAfter: 1}
+		}
+		return nil
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("rate limit retry: %d attempts, %v", attempts, err)
+	}
+
+	attempts = 0
+	permanentError := errors.New("permanent error")
+	err = retryRateLimit(ctx, func() error {
+		attempts++
+		return permanentError
+	})
+	if !errors.Is(err, permanentError) || attempts != 1 {
+		t.Fatalf("permanent error: %d attempts, %v", attempts, err)
+	}
+
+	cancelledContext, stop := context.WithCancel(context.Background())
+	stop()
+	attempts = 0
+	err = retryRateLimit(cancelledContext, func() error {
+		attempts++
+		return &bot.TooManyRequestsError{RetryAfter: 1}
+	})
+	if !errors.Is(err, context.Canceled) || attempts != 1 {
+		t.Fatalf("cancelled retry: %d attempts, %v", attempts, err)
 	}
 }

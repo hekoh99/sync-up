@@ -940,6 +940,8 @@ The migration must not create an unrelated scheduling group or invalidate the im
 
 Process observed migration messages in reception order, update the mapping before admitting subsequent work, and route old queued and new work through the same GroupID. Store the initial and current Chat IDs in the group record, so either endpoint of the observed Group-to-Supergroup migration can be resolved and duplicate messages handled idempotently. Reject mapping conflicts without merging groups. Queued work uses the current Chat ID for API requests. Separate migration history and automatic recovery of missed migration events are out of scope.
 
+Telegram's [Bot API dialog IDs](https://core.telegram.org/api/bots/ids) are unique across peers, with distinct ranges for Basic Groups and Supergroups. An unexpected mapping conflict or storage failure stops polling with a clear error before the failed Update is acknowledged. Investigate the failure before restarting; SyncUp does not maintain a separate identity quarantine.
+
 ## 18. Telegram Library and Update Reception
 
 ### 18.1. Library

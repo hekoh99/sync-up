@@ -85,7 +85,10 @@ func (repository *ChatRepository) FindByGroupID(ctx context.Context, groupID str
 // MigrateChat updates the current Chat ID while keeping the initial ID stable.
 // A repeated migration to the current ID is a no-op; stale and conflicting
 // transitions cannot overwrite the current mapping.
-func (repository *ChatRepository) MigrateChat(ctx context.Context, oldChatID, newChatID int64) (telegram.ChatGroup, error) {
+func (repository *ChatRepository) MigrateChat(
+	ctx context.Context,
+	oldChatID, newChatID int64,
+) (telegram.ChatGroup, error) {
 	if oldChatID >= 0 || newChatID >= 0 || oldChatID == newChatID {
 		return telegram.ChatGroup{}, telegram.ErrInvalidChatSettings
 	}
@@ -133,18 +136,30 @@ func (repository *ChatRepository) SetLanguage(ctx context.Context, groupID strin
 		return telegram.ErrInvalidChatSettings
 	}
 
-	return repository.updateChatSetting(ctx, `UPDATE telegram_groups SET language = ? WHERE group_id = ?`, language, groupID)
+	query := `UPDATE telegram_groups SET language = ? WHERE group_id = ?`
+	return repository.updateChatSetting(ctx, query, language, groupID)
 }
 
-func (repository *ChatRepository) SetNotificationMode(ctx context.Context, groupID string, mode telegram.NotificationMode) error {
-	if groupID == "" || (mode != telegram.NotificationDefault && mode != telegram.NotificationSilent && mode != telegram.NotificationOff) {
+func (repository *ChatRepository) SetNotificationMode(
+	ctx context.Context,
+	groupID string,
+	mode telegram.NotificationMode,
+) error {
+	if groupID == "" || (mode != telegram.NotificationDefault &&
+		mode != telegram.NotificationSilent && mode != telegram.NotificationOff) {
 		return telegram.ErrInvalidChatSettings
 	}
 
-	return repository.updateChatSetting(ctx, `UPDATE telegram_groups SET notification_mode = ? WHERE group_id = ?`, mode, groupID)
+	query := `UPDATE telegram_groups SET notification_mode = ? WHERE group_id = ?`
+	return repository.updateChatSetting(ctx, query, mode, groupID)
 }
 
-func (repository *ChatRepository) updateChatSetting(ctx context.Context, query string, value any, groupID string) error {
+func (repository *ChatRepository) updateChatSetting(
+	ctx context.Context,
+	query string,
+	value any,
+	groupID string,
+) error {
 	return repository.writeChat(ctx, func(transaction *sql.Tx) error {
 		result, err := transaction.ExecContext(ctx, query, value, groupID)
 		if err != nil {

@@ -238,7 +238,8 @@ Chat identity mappings and group settings are persisted in SQLite. A Telegram Ch
 
 ### Task 07. Bot Runtime, Ordered Update Reception and Group Execution
 
-**Status:** Pending.  
+**Status:** Implemented; verification in actual Telegram groups remains pending.
+
 **Original task(s):** 08, 09
 
 
@@ -280,7 +281,7 @@ Requests belonging to the same group do not execute concurrently or out of norma
 - Dispatch subsequent requests after the Migration mapping has been updated.
 - Preserve ordering between existing queued requests and subsequent requests belonging to the same group.
 - Serialize admission and mapping changes in reception order. Resolve duplicate migration messages from either old or new Chat ID using retained identity information; do not create a new group for a migration message before resolving it. Existing queued work must resolve the current Chat ID when making Telegram API calls.
-- Stop or reject affected admissions on mapping conflict or failed persistence; never route them to a newly created unrelated group. Missed migration events remain out of scope.
+- Stop polling and log unexpected mapping conflicts or persistence failures without acknowledging the failed Update or routing it to an unrelated group. Missed migration events and automatic recovery are out of scope.
 - Advance the Polling Offset only after successful queue admission.
 - Prevent Offset advancement from skipping earlier Updates that have not been successfully admitted.
 

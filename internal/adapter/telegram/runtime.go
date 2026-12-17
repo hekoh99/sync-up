@@ -1,0 +1,353 @@
+package telegram
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-telegram/bot"
+	"github.com/go-telegram/bot/models"
+	"github.com/hekoh99/sync-up/internal/scheduling"
+)
+
+const (
+	defaultWorkers       = 4
+	defaultQueueCapacity = 256
+	defaultRecentUpdates = 1024
+	shutdownGrace        = 30 * time.Second
+	maxPollingFailures   = 5
+)
+
+type telegramMessenger interface {
+	SendMessage(context.Context, *bot.SendMessageParams) (*models.Message, error)
+	AnswerCallbackQuery(context.Context, *bot.AnswerCallbackQueryParams) (bool, error)
+}
+
+type updateSource interface {
+	getUpdates(context.Context, int64) ([]json.RawMessage, error)
+}
+
+// Runtime receives ordered updates and dispatches them without exposing
+// Scheduling operations before authorization and recovery are implemented.
+type Runtime struct {
+	chats      ChatRepository
+	scheduling *scheduling.Service
+	messenger  telegramMessenger
+	poller     updateSource
+	logger     *slog.Logger
+}
+
+// NewRuntime prepares the development bot. The database and its repositories
+// remain owned by the composition root.
+func NewRuntime(
+	token string,
+	chats ChatRepository,
+	service *scheduling.Service,
+	logger *slog.Logger,
+) (*Runtime, error) {
+	if strings.TrimSpace(token) == "" || chats == nil || service == nil || logger == nil {
+		return nil, errors.New("telegram runtime requires token, repositories, scheduling service, and logger")
+	}
+
+	client := &http.Client{Timeout: 35 * time.Second}
+	messenger, err := bot.New(token, bot.WithSkipGetMe(), bot.WithHTTPClient(30*time.Second, client))
+	if err != nil {
+		return nil, errors.New("initialize telegram client")
+	}
+
+	return &Runtime{
+		chats:      chats,
+		scheduling: service,
+		messenger:  messenger,
+		poller:     &updatePoller{client: client, endpoint: "https://api.telegram.org/bot" + token + "/getUpdates"},
+		logger:     logger,
+	}, nil
+}
+
+// Run stops receiving on cancellation and allows accepted work to drain before
+// returning. The caller must close the shared database after Run returns.
+func (runtime *Runtime) Run(ctx context.Context) error {
+	executor := newUpdateExecutor(defaultWorkers, defaultQueueCapacity, defaultRecentUpdates, runtime.handleUpdate)
+	err := runtime.receive(ctx, executor)
+
+	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+
+	shutdownError := executor.shutdown(shutdownContext)
+	if shutdownError != nil {
+		return fmt.Errorf("telegram shutdown: %w", shutdownError)
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+
+	return err
+}
+
+func (runtime *Runtime) receive(ctx context.Context, executor *updateExecutor) error {
+	var offset int64
+	failures := 0
+
+	for {
+		updates, err := runtime.poller.getUpdates(ctx, offset)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			failures++
+
+			var apiError *pollingError
+			if errors.As(err, &apiError) && apiError.status >= 400 && apiError.status < 500 && apiError.status != 429 {
+				return apiError
+			}
+			if failures >= maxPollingFailures {
+				return fmt.Errorf("telegram polling failed after %d attempts: %w", failures, err)
+			}
+
+			delay := time.Duration(failures) * time.Second
+			if apiError != nil && apiError.retryAfter > delay {
+				delay = apiError.retryAfter
+			}
+
+			runtime.logger.Warn("telegram polling failed; retrying", "attempt", failures)
+			if err := waitForRetry(ctx, delay); err != nil {
+				return err
+			}
+			continue
+		}
+		failures = 0
+
+		decoded := make([]models.Update, 0, len(updates))
+		for _, raw := range updates {
+			var update models.Update
+
+			if err := json.Unmarshal(raw, &update); err != nil || update.ID <= 0 || update.ID == math.MaxInt64 {
+				return errors.New("invalid telegram update received")
+			}
+			decoded = append(decoded, update)
+		}
+
+		sort.SliceStable(decoded, func(left, right int) bool {
+			return decoded[left].ID < decoded[right].ID
+		})
+
+		for index := range decoded {
+			update := &decoded[index]
+			if update.ID < offset {
+				continue
+			}
+
+			if err := runtime.admit(ctx, executor, update); err != nil {
+				return fmt.Errorf("admit telegram update: %w", err)
+			}
+			offset = update.ID + 1
+		}
+	}
+}
+
+func (runtime *Runtime) admit(ctx context.Context, executor *updateExecutor, update *models.Update) error {
+	chat := updateChat(update)
+	if chat == nil {
+		if update.CallbackQuery != nil {
+			return executor.submit(ctx, "callback:"+update.CallbackQuery.ID, update)
+		}
+		return nil
+	}
+
+	if chat.Type == models.ChatTypePrivate {
+		if update.CallbackQuery != nil || (update.Message != nil && isStartCommand(update.Message.Text)) {
+			return executor.submit(ctx, "private:"+strconv.FormatInt(chat.ID, 10), update)
+		}
+		return nil
+	}
+
+	if chat.Type != models.ChatTypeGroup && chat.Type != models.ChatTypeSupergroup {
+		if update.CallbackQuery != nil {
+			return executor.submit(ctx, "callback:"+update.CallbackQuery.ID, update)
+		}
+		return nil
+	}
+
+	if update.Message != nil {
+		if update.Message.MigrateToChatID != 0 || update.Message.MigrateFromChatID != 0 {
+			return runtime.admitMigration(ctx, executor, update)
+		}
+	}
+
+	group, err := runtime.resolveChat(ctx, chat.ID)
+	if err != nil {
+		return err
+	}
+	if update.Message != nil {
+		// Register the group, but ignore ordinary conversation.
+		return nil
+	}
+
+	return executor.submit(ctx, group.GroupID, update)
+}
+
+func (runtime *Runtime) admitMigration(
+	ctx context.Context,
+	executor *updateExecutor,
+	update *models.Update,
+) error {
+	message := update.Message
+	oldChatID := message.MigrateFromChatID
+	newChatID := message.Chat.ID
+	if message.MigrateToChatID != 0 {
+		oldChatID = message.Chat.ID
+		newChatID = message.MigrateToChatID
+	}
+
+	group, err := runtime.chats.MigrateChat(ctx, oldChatID, newChatID)
+	if err != nil {
+		runtime.logger.Error(
+			"telegram migration mapping failed",
+			"old_chat_id", oldChatID,
+			"new_chat_id", newChatID,
+			"error", err,
+		)
+		return err
+	}
+
+	return executor.submit(ctx, group.GroupID, update)
+}
+
+func (runtime *Runtime) resolveChat(ctx context.Context, chatID int64) (ChatGroup, error) {
+	group, err := runtime.chats.FindByChatID(ctx, chatID)
+	if errors.Is(err, ErrChatNotFound) {
+		return runtime.chats.RegisterChat(ctx, chatID)
+	}
+	return group, err
+}
+
+func updateChat(update *models.Update) *models.Chat {
+	if update.Message != nil {
+		return &update.Message.Chat
+	}
+
+	if update.MyChatMember != nil {
+		return &update.MyChatMember.Chat
+	}
+
+	if update.ChatMember != nil {
+		return &update.ChatMember.Chat
+	}
+
+	if update.CallbackQuery != nil {
+		message := update.CallbackQuery.Message
+		if message.Message != nil {
+			return &message.Message.Chat
+		}
+		if message.InaccessibleMessage != nil {
+			return &message.InaccessibleMessage.Chat
+		}
+	}
+
+	return nil
+}
+
+func isStartCommand(text string) bool {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return false
+	}
+
+	command := strings.SplitN(fields[0], "@", 2)[0]
+	return command == "/start"
+}
+
+func (runtime *Runtime) handleUpdate(ctx context.Context, groupID string, update *models.Update) {
+	if update.CallbackQuery != nil {
+		err := runtime.answerCallback(ctx, update.CallbackQuery.ID)
+		if err != nil {
+			runtime.logger.Warn("telegram callback acknowledgement failed")
+		}
+		return
+	}
+
+	if update.Message != nil && update.Message.Chat.Type == models.ChatTypePrivate {
+		err := runtime.sendGuidance(ctx, update.Message.Chat.ID)
+		if err != nil {
+			runtime.logger.Warn("telegram guidance delivery failed")
+		}
+		return
+	}
+
+	// Resolve the current Chat ID when queued group work executes, so queued
+	// work does not retain a superseded Chat ID after group migration.
+	if !strings.HasPrefix(groupID, "private:") && !strings.HasPrefix(groupID, "callback:") {
+		if _, err := runtime.chats.FindByGroupID(ctx, groupID); err != nil {
+			runtime.logger.Warn("telegram group lookup failed")
+		}
+	}
+}
+
+func (runtime *Runtime) sendGuidance(ctx context.Context, chatID int64) error {
+	err := retryRateLimit(ctx, func() error {
+		_, err := runtime.messenger.SendMessage(ctx, &bot.SendMessageParams{
+			ChatID: chatID,
+			Text:   "Add SyncUp to a Telegram group. Scheduling features are under development.",
+		})
+		return err
+	})
+	if err != nil {
+		return errors.New("telegram guidance delivery failed")
+	}
+	return nil
+}
+
+func (runtime *Runtime) answerCallback(ctx context.Context, callbackID string) error {
+	err := retryRateLimit(ctx, func() error {
+		_, err := runtime.messenger.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
+			CallbackQueryID: callbackID,
+			Text:            "This action is not available yet.",
+		})
+		return err
+	})
+	if err != nil {
+		return errors.New("telegram callback acknowledgement failed")
+	}
+	return nil
+}
+
+// A rate limit is an explicit rejection; other send failures may have an
+// uncertain delivery outcome and are not retried.
+func retryRateLimit(ctx context.Context, action func() error) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		err := action()
+		if err == nil {
+			return nil
+		}
+
+		var rateLimit *bot.TooManyRequestsError
+		if !errors.As(err, &rateLimit) || rateLimit.RetryAfter <= 0 || attempt == 2 {
+			return err
+		}
+		if err := waitForRetry(ctx, time.Duration(rateLimit.RetryAfter)*time.Second); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func waitForRetry(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
