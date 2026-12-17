@@ -65,6 +65,10 @@ make run
 
 Stop the process with Ctrl-C or SIGTERM to drain accepted updates. This runtime
 is for development only and does not expose Scheduling actions.
+It does reconcile existing Open Session submissions against current Telegram
+membership at startup and after administrator access is restored. Observed
+member departures can also remove Open Session submissions. Real Telegram
+group verification of these behaviors remains pending.
 
 ## Refreshing Time Zone Search Data
 

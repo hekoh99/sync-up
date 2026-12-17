@@ -86,6 +86,7 @@ func (authorization *authorizer) getMember(
 	chatID, userID int64,
 ) (*models.ChatMember, error) {
 	var member *models.ChatMember
+
 	err := retryRateLimit(ctx, func() error {
 		var lookupError error
 		member, lookupError = authorization.members.GetChatMember(ctx, &bot.GetChatMemberParams{

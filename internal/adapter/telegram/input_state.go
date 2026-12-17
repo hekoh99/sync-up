@@ -236,6 +236,14 @@ func (manager *InputStateManager) InvalidateSession(groupID, sessionID string) i
 	return removed
 }
 
+// ClearUser removes the departing user's temporary input in one group.
+func (manager *InputStateManager) ClearUser(key InputKey) {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	delete(manager.states, key)
+}
+
 // ClearGroup removes temporary input when the bot leaves a group.
 func (manager *InputStateManager) ClearGroup(groupID string) int {
 	manager.mutex.Lock()

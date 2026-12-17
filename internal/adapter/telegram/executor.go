@@ -10,10 +10,16 @@ import (
 
 var ErrExecutorStopped = errors.New("telegram executor stopped")
 
-// updateExecutor bounds admitted work and runs one update per group at a time.
+type groupWork struct {
+	update *models.Update
+	run    func(context.Context)
+}
+
+// updateExecutor bounds admitted work and runs one item per group at a time.
 type updateExecutor struct {
 	mutex       sync.Mutex
-	queues      map[string][]*models.Update
+	queues      map[string][]groupWork
+	workCount   int
 	ready       []string
 	inFlight    map[int64]bool
 	recent      map[int64]bool
@@ -36,7 +42,7 @@ func newUpdateExecutor(
 ) *updateExecutor {
 	workContext, cancelWork := context.WithCancel(context.Background())
 	executor := &updateExecutor{
-		queues:      make(map[string][]*models.Update),
+		queues:      make(map[string][]groupWork),
 		inFlight:    make(map[int64]bool),
 		recent:      make(map[int64]bool),
 		capacity:    capacity,
@@ -56,6 +62,14 @@ func newUpdateExecutor(
 }
 
 func (executor *updateExecutor) submit(ctx context.Context, groupID string, update *models.Update) error {
+	return executor.submitWork(ctx, groupID, groupWork{update: update})
+}
+
+func (executor *updateExecutor) submitInternal(ctx context.Context, groupID string, run func(context.Context)) error {
+	return executor.submitWork(ctx, groupID, groupWork{run: run})
+}
+
+func (executor *updateExecutor) submitWork(ctx context.Context, groupID string, work groupWork) error {
 	for {
 		executor.mutex.Lock()
 		if err := ctx.Err(); err != nil {
@@ -66,17 +80,20 @@ func (executor *updateExecutor) submit(ctx context.Context, groupID string, upda
 			executor.mutex.Unlock()
 			return ErrExecutorStopped
 		}
-		if executor.inFlight[update.ID] || executor.recent[update.ID] {
+		if work.update != nil && (executor.inFlight[work.update.ID] || executor.recent[work.update.ID]) {
 			executor.mutex.Unlock()
 			return nil
 		}
 
-		if len(executor.inFlight) < executor.capacity {
+		if executor.workCount < executor.capacity {
 			if _, exists := executor.queues[groupID]; !exists {
 				executor.ready = append(executor.ready, groupID)
 			}
-			executor.queues[groupID] = append(executor.queues[groupID], update)
-			executor.inFlight[update.ID] = true
+			executor.queues[groupID] = append(executor.queues[groupID], work)
+			executor.workCount++
+			if work.update != nil {
+				executor.inFlight[work.update.ID] = true
+			}
 			executor.notifyLocked()
 			executor.mutex.Unlock()
 			return nil
@@ -98,7 +115,7 @@ func (executor *updateExecutor) runWorker() {
 
 	for {
 		executor.mutex.Lock()
-		if executor.aborted || (executor.stopping && len(executor.inFlight) == 0) {
+		if executor.aborted || (executor.stopping && executor.workCount == 0) {
 			executor.mutex.Unlock()
 			return
 		}
@@ -114,29 +131,37 @@ func (executor *updateExecutor) runWorker() {
 		executor.ready[0] = ""
 		executor.ready = executor.ready[1:]
 		queue := executor.queues[groupID]
-		update := queue[0]
-		queue[0] = nil
-		// Keep the group in queues while its worker owns the update, even if
+		work := queue[0]
+		queue[0] = groupWork{}
+		// Keep the group in queues while its worker owns the work, even if
 		// nothing is pending. New submissions then wait for finish to make the
 		// group ready again instead of starting a second worker for the group.
 		executor.queues[groupID] = queue[1:]
 		executor.mutex.Unlock()
 
-		executor.handle(executor.workContext, groupID, update)
-		executor.finish(groupID, update.ID)
+		if work.update != nil {
+			executor.handle(executor.workContext, groupID, work.update)
+		} else {
+			work.run(executor.workContext)
+		}
+		executor.finish(groupID, work)
 	}
 }
 
-func (executor *updateExecutor) finish(groupID string, updateID int64) {
+func (executor *updateExecutor) finish(groupID string, work groupWork) {
 	executor.mutex.Lock()
 	defer executor.mutex.Unlock()
 
-	delete(executor.inFlight, updateID)
-	executor.recent[updateID] = true
-	executor.recentOrder = append(executor.recentOrder, updateID)
-	if len(executor.recentOrder) > executor.recentLimit {
-		delete(executor.recent, executor.recentOrder[0])
-		executor.recentOrder = executor.recentOrder[1:]
+	executor.workCount--
+	if work.update != nil {
+		updateID := work.update.ID
+		delete(executor.inFlight, updateID)
+		executor.recent[updateID] = true
+		executor.recentOrder = append(executor.recentOrder, updateID)
+		if len(executor.recentOrder) > executor.recentLimit {
+			delete(executor.recent, executor.recentOrder[0])
+			executor.recentOrder = executor.recentOrder[1:]
+		}
 	}
 
 	if !executor.aborted && len(executor.queues[groupID]) > 0 {
@@ -155,7 +180,7 @@ func (executor *updateExecutor) shutdown(ctx context.Context) error {
 	executor.stopping = true
 	executor.notifyLocked()
 
-	for len(executor.inFlight) > 0 {
+	for executor.workCount > 0 {
 		changed := executor.changed
 		executor.mutex.Unlock()
 
@@ -164,7 +189,7 @@ func (executor *updateExecutor) shutdown(ctx context.Context) error {
 			executor.mutex.Lock()
 		case <-ctx.Done():
 			executor.mutex.Lock()
-			if len(executor.inFlight) == 0 {
+			if executor.workCount == 0 {
 				executor.mutex.Unlock()
 				executor.workers.Wait()
 				executor.cancelWork()
@@ -173,8 +198,11 @@ func (executor *updateExecutor) shutdown(ctx context.Context) error {
 
 			executor.aborted = true
 			for groupID, queue := range executor.queues {
-				for _, update := range queue {
-					delete(executor.inFlight, update.ID)
+				for _, work := range queue {
+					executor.workCount--
+					if work.update != nil {
+						delete(executor.inFlight, work.update.ID)
+					}
 				}
 				delete(executor.queues, groupID)
 			}

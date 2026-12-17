@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-telegram/bot"
@@ -38,13 +39,17 @@ type updateSource interface {
 // Runtime receives ordered updates and dispatches them without exposing
 // Scheduling operations before authorization and recovery are implemented.
 type Runtime struct {
-	chats      ChatRepository
-	authorizer *authorizer
-	inputs     *InputStateManager
-	scheduling *scheduling.Service
-	messenger  telegramMessenger
-	poller     updateSource
-	logger     *slog.Logger
+	chats       ChatRepository
+	authorizer  *authorizer
+	inputs      *InputStateManager
+	scheduling  *scheduling.Service
+	messenger   telegramMessenger
+	poller      updateSource
+	logger      *slog.Logger
+	recovery    *groupRecovery
+	updateMutex sync.Mutex
+	lastUpdate  map[string]int64
+	startedAt   time.Time
 }
 
 // NewRuntime prepares the development bot. The database and its repositories
@@ -87,12 +92,19 @@ func NewRuntime(
 // returning. The caller must close the shared database after Run returns.
 func (runtime *Runtime) Run(ctx context.Context) error {
 	executor := newUpdateExecutor(defaultWorkers, defaultQueueCapacity, defaultRecentUpdates, runtime.handleUpdate)
+	runtime.startedAt = time.Now()
+	runtime.lastUpdate = make(map[string]int64)
+	runtime.recovery = newGroupRecovery(runtime, executor, ctx)
+	runtime.recovery.start()
+
 	err := runtime.receive(ctx, executor)
+	runtime.recovery.cancel()
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 
 	shutdownError := executor.shutdown(shutdownContext)
+	runtime.recovery.workers.Wait()
 	if shutdownError != nil {
 		return fmt.Errorf("telegram shutdown: %w", shutdownError)
 	}
@@ -277,15 +289,50 @@ func isStartCommand(text string) bool {
 	return command == "/start"
 }
 
+func (runtime *Runtime) recordGroupUpdate(groupID string, updateID int64) int64 {
+	runtime.updateMutex.Lock()
+	defer runtime.updateMutex.Unlock()
+
+	if runtime.lastUpdate == nil {
+		runtime.lastUpdate = make(map[string]int64)
+	}
+	previousID := runtime.lastUpdate[groupID]
+	if updateID > previousID {
+		runtime.lastUpdate[groupID] = updateID
+	}
+	return previousID
+}
+
 func (runtime *Runtime) handleUpdate(ctx context.Context, groupID string, update *models.Update) {
+	previousID := runtime.recordGroupUpdate(groupID, update.ID)
+
+	if update.MyChatMember != nil {
+		runtime.handleBotMembership(ctx, groupID, update, previousID)
+		return
+	}
+	if update.ChatMember != nil {
+		runtime.handleMembership(ctx, groupID, update, previousID)
+		return
+	}
+
 	if update.CallbackQuery != nil {
 		message := "This action is not available yet."
 		chat := updateChat(update)
 		if chat != nil && (chat.Type == models.ChatTypeGroup || chat.Type == models.ChatTypeSupergroup) {
 			if runtime.authorizer == nil {
 				message = authorizationMessage(ErrAuthorizationUnavailable)
-			} else if _, err := runtime.authorizer.authorize(ctx, update, false); err != nil {
+			} else if member, err := runtime.authorizer.authorize(ctx, update, false); err != nil {
 				message = authorizationMessage(err)
+			} else if member.GroupID != groupID {
+				message = authorizationMessage(ErrAuthorizationUnavailable)
+			} else if runtime.scheduling != nil {
+				status := runtime.recovery.status(groupID)
+				if status == recoveryUnknown || status == recoveryBlocked {
+					runtime.recovery.recover(ctx, groupID)
+				}
+				if runtime.recovery.status(groupID) != recoveryReady {
+					message = "This group is not ready yet. Please try again later."
+				}
 			}
 		}
 

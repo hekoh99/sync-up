@@ -295,7 +295,7 @@ The actual Telegram Bot runs and receives Updates from multiple groups. The agre
 
 ### Task 08. User Identity and Access Authorization
 
-**Status:** Implemented; Scheduling screens remain gated by Task 09 recovery.
+**Status:** Implemented; Scheduling screens are introduced in later tasks.
 
 **Original task(s):** 10
 
@@ -320,7 +320,7 @@ Only current chat members can access Scheduling functionality belonging to their
 
 ### Task 09. Group Readiness, Membership Changes, Bot Lifecycle and Recovery
 
-**Status:** Pending.  
+**Status:** Implemented; verification in actual Telegram groups remains pending.
 **Original task(s):** 25, 26, 24
 
 
@@ -395,6 +395,8 @@ Bot privilege and chat status changes are correctly reflected in Scheduling acce
 - Apply the notification policy when Availability is removed.
 
 The core requires stale departures not to remove post-rejoin submissions. Because the adapter does not keep durable membership generations or Update history, it cannot always prove whether an event is stale after a failure. When freshness is not established, fail safe using the current-membership rule above; document and test the remaining observational limitation rather than claiming an unconditional guarantee.
+
+The runtime treats both member and Bot membership events dated at or before its startup, and events whose Update ID does not advance the last processed ID for the group, as uncertain. Other events are treated as fresh. Telegram timestamps have one-second resolution and neither timestamps nor the bounded in-memory observations establish a durable membership history; an undetectable stale event remains a documented limitation. Recovery retries unverified lookup failures, including forbidden responses; confirmed loss of Bot access or administrator privileges waits for a corresponding state change. An authorized request can also trigger reconciliation after privileges are restored. An uncertain Bot event that indicates a possible interruption triggers reconciliation even when current administrator privileges are verified.
 
 **Completion Criteria**
 
@@ -849,7 +851,7 @@ All essential functionality works together in the actual Telegram environment us
 - [x] Task 06. Chat Identity and Settings Persistence
 - [ ] Task 07. Bot Runtime, Ordered Update Reception and Group Execution
 - [x] Task 08. User Identity and Access Authorization
-- [ ] Task 09. Group Readiness, Membership Changes, Bot Lifecycle and Recovery
+- [x] Task 09. Group Readiness, Membership Changes, Bot Lifecycle and Recovery
 
 
 ### Phase 3. First Usable Screens and Session Management

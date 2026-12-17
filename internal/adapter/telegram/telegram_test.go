@@ -1631,3 +1631,624 @@ func TestRuntimeAcknowledgesUnauthorizedGroupCallback(t *testing.T) {
 		t.Fatal("unauthorized callback was not acknowledged")
 	}
 }
+
+type recoveryTestRepository struct {
+	session *scheduling.Session
+}
+
+func (repository *recoveryTestRepository) Create(_ context.Context, session *scheduling.Session) error {
+	repository.session = session
+	return nil
+}
+
+func (repository *recoveryTestRepository) Get(_ context.Context, id string) (*scheduling.Session, error) {
+	if repository.session == nil || repository.session.ID() != id {
+		return nil, &scheduling.Error{Kind: scheduling.NotFound}
+	}
+	return repository.session, nil
+}
+
+func (repository *recoveryTestRepository) FindByGroup(_ context.Context, groupID string) ([]*scheduling.Session, error) {
+	if repository.session == nil || repository.session.GroupID() != groupID {
+		return nil, nil
+	}
+	return []*scheduling.Session{repository.session}, nil
+}
+
+func (repository *recoveryTestRepository) FindOpenByGroup(_ context.Context, groupID string) (*scheduling.Session, error) {
+	if repository.session == nil || repository.session.GroupID() != groupID ||
+		repository.session.Status() != scheduling.SessionOpen {
+		return nil, nil
+	}
+	return repository.session, nil
+}
+
+func (repository *recoveryTestRepository) FindOpenSessionRecoveryTargets(context.Context) ([]scheduling.OpenSessionRecoveryTarget, error) {
+	return nil, nil
+}
+
+func (repository *recoveryTestRepository) Delete(context.Context, string) error { return nil }
+
+func (repository *recoveryTestRepository) Update(ctx context.Context, id string, change func(*scheduling.Session) error) error {
+	session, err := repository.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	return change(session)
+}
+
+type recoveryTestMessenger struct {
+	messages  []*bot.SendMessageParams
+	callbacks []*bot.AnswerCallbackQueryParams
+}
+
+func (messenger *recoveryTestMessenger) SendMessage(_ context.Context, params *bot.SendMessageParams) (*models.Message, error) {
+	messenger.messages = append(messenger.messages, params)
+	return &models.Message{}, nil
+}
+
+func (messenger *recoveryTestMessenger) AnswerCallbackQuery(
+	_ context.Context,
+	params *bot.AnswerCallbackQueryParams,
+) (bool, error) {
+	messenger.callbacks = append(messenger.callbacks, params)
+	return true, nil
+}
+
+func TestRecoveryAndMembershipDepartures(t *testing.T) {
+	ctx := context.Background()
+	groupID := "telegram:-10"
+	now := time.Now().UTC()
+	session, err := scheduling.NewSession("session", groupID, "Meeting", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeRange, err := scheduling.NewTimeRange(now.Add(time.Hour), now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, userID := range []string{"telegram:20", "telegram:21"} {
+		if err := session.SubmitAvailability(userID, "UTC", availability); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	repository := &recoveryTestRepository{session: session}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "new" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: groupID, CurrentChatID: -10, Language: LanguageKorean, NotificationMode: NotificationDefault},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1:  testMember(models.ChatMemberTypeAdministrator, false),
+		20: testMember(models.ChatMemberTypeMember, false),
+		21: testMember(models.ChatMemberTypeLeft, false),
+	}}
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats:      chats,
+		authorizer: &authorizer{chats: chats, members: lookup, botID: 1},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		startedAt:  now,
+	}
+
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer func() {
+		runtime.recovery.cancel()
+		runtime.recovery.workers.Wait()
+	}()
+
+	lookup.errors = map[int64]error{21: errors.New("temporary failure")}
+	runtime.recovery.recover(ctx, groupID)
+	if runtime.recovery.status(groupID) == recoveryReady {
+		t.Fatal("lookup failure marked group ready")
+	}
+	if _, exists := session.FindSubmissionByUserID("telegram:21"); !exists {
+		t.Fatal("lookup failure removed submission")
+	}
+
+	lookup.errors = nil
+	runtime.recovery.recover(ctx, groupID)
+	if runtime.recovery.status(groupID) != recoveryReady {
+		t.Fatal("successful reconciliation did not mark group ready")
+	}
+	if _, exists := session.FindSubmissionByUserID("telegram:21"); exists {
+		t.Fatal("departed submitter was not reconciled")
+	}
+	if len(messenger.messages) != 1 || !messenger.messages[0].DisableNotification ||
+		!strings.Contains(messenger.messages[0].Text, "그룹") {
+		t.Fatalf("departure notification = %+v", messenger.messages)
+	}
+
+	key := InputKey{GroupID: groupID, UserID: "telegram:20"}
+	otherKey := InputKey{GroupID: groupID, UserID: "telegram:21"}
+	if _, err := runtime.inputs.Start(key, InputState{Operation: "edit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.inputs.Start(otherKey, InputState{Operation: "edit"}); err != nil {
+		t.Fatal(err)
+	}
+	departure := &models.Update{ID: 10, ChatMember: &models.ChatMemberUpdated{
+		Date:          int(now.Unix()),
+		OldChatMember: *testMember(models.ChatMemberTypeMember, false),
+		NewChatMember: models.ChatMember{Type: models.ChatMemberTypeLeft, Left: &models.ChatMemberLeft{User: &models.User{ID: 20}}},
+	}}
+	runtime.handleUpdate(ctx, groupID, departure)
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); !exists {
+		t.Fatal("uncertain departure removed current member's submission")
+	}
+
+	departure.ID = 11
+	departure.ChatMember.Date = int(now.Unix()) + 1
+	runtime.handleUpdate(ctx, groupID, departure)
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); exists {
+		t.Fatal("fresh departure did not remove submission")
+	}
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatalf("departing user's input remains: %v", err)
+	}
+	if _, err := runtime.inputs.Get(otherKey); err != nil {
+		t.Fatalf("another user's input was removed: %v", err)
+	}
+	if len(messenger.messages) != 2 {
+		t.Fatalf("departure notifications = %d", len(messenger.messages))
+	}
+	runtime.handleUpdate(ctx, groupID, departure)
+	if len(messenger.messages) != 2 {
+		t.Fatal("duplicate departure produced a notification")
+	}
+
+	botRemoval := &models.ChatMemberUpdated{
+		Date:          int(now.Unix()) + 1,
+		OldChatMember: *testMember(models.ChatMemberTypeAdministrator, false),
+		NewChatMember: *testMember(models.ChatMemberTypeLeft, false),
+	}
+	runtime.handleBotMembership(ctx, groupID, &models.Update{ID: 12, MyChatMember: botRemoval}, 11)
+	if runtime.recovery.status(groupID) == recoveryReady {
+		t.Fatal("removed bot left group ready")
+	}
+	if _, err := runtime.inputs.Get(otherKey); !errors.Is(err, ErrInputNotFound) {
+		t.Fatalf("bot removal did not clear group input: %v", err)
+	}
+
+	botRestored := &models.ChatMemberUpdated{
+		Date:          int(now.Unix()) + 1,
+		OldChatMember: *testMember(models.ChatMemberTypeMember, false),
+		NewChatMember: *testMember(models.ChatMemberTypeAdministrator, false),
+	}
+	runtime.handleBotMembership(ctx, groupID, &models.Update{ID: 13, MyChatMember: botRestored}, 12)
+	if runtime.recovery.status(groupID) != recoveryReady {
+		t.Fatal("restored bot privileges did not trigger recovery")
+	}
+
+	runtime.notifyDeparture(ctx, ChatGroup{GroupID: groupID, NotificationMode: NotificationOff})
+	if len(messenger.messages) != 2 {
+		t.Fatal("disabled notifications produced a message")
+	}
+}
+
+type blockingRecoveryLookup struct {
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (lookup *blockingRecoveryLookup) GetChatMember(
+	ctx context.Context,
+	params *bot.GetChatMemberParams,
+) (*models.ChatMember, error) {
+	if params.ChatID == int64(-10) {
+		select {
+		case lookup.blocked <- struct{}{}:
+		default:
+		}
+		select {
+		case <-lookup.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return testMember(models.ChatMemberTypeAdministrator, false), nil
+}
+
+func TestRecoveryUsesGroupExecutorWithoutBlockingOtherGroups(t *testing.T) {
+	ctx := context.Background()
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: "telegram:-10", CurrentChatID: -10},
+		-20: {GroupID: "telegram:-20", CurrentChatID: -20},
+	}}
+	lookup := &blockingRecoveryLookup{blocked: make(chan struct{}, 1), release: make(chan struct{})}
+	service, err := scheduling.NewService(&recoveryTestRepository{}, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{
+		chats:      chats,
+		authorizer: &authorizer{chats: chats, members: lookup, botID: 1},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	executor := newUpdateExecutor(2, 4, 4, runtime.handleUpdate)
+	runtime.recovery = newGroupRecovery(runtime, executor, ctx)
+	defer func() {
+		if err := executor.shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if err := executor.submitInternal(ctx, "telegram:-10", func(ctx context.Context) {
+		runtime.recovery.recover(ctx, "telegram:-10")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-lookup.blocked:
+	case <-time.After(time.Second):
+		t.Fatal("first group did not begin recovery")
+	}
+	if err := executor.submitInternal(ctx, "telegram:-20", func(ctx context.Context) {
+		runtime.recovery.recover(ctx, "telegram:-20")
+	}); err != nil {
+		close(lookup.release)
+		t.Fatal(err)
+	}
+
+	deadline := time.After(time.Second)
+	for runtime.recovery.status("telegram:-20") != recoveryReady {
+		select {
+		case <-deadline:
+			close(lookup.release)
+			t.Fatal("second group was blocked by first group's recovery")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if runtime.recovery.status("telegram:-10") == recoveryReady {
+		close(lookup.release)
+		t.Fatal("blocked group became ready before verification")
+	}
+	close(lookup.release)
+}
+
+func TestExecutorInternalWorkOrderingAndUpdateDeduplication(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan string, 4)
+	release := make(chan struct{})
+	executor := newUpdateExecutor(2, 2, 1, func(_ context.Context, _ string, update *models.Update) {
+		started <- strconv.FormatInt(update.ID, 10)
+	})
+
+	if err := executor.submitInternal(ctx, "group", func(context.Context) {
+		started <- "recovery"
+		<-release
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if item := <-started; item != "recovery" {
+		t.Fatalf("first work = %s", item)
+	}
+	if err := executor.submit(ctx, "group", &models.Update{ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	admitted := make(chan error, 1)
+	go func() {
+		admitted <- executor.submitInternal(ctx, "other", func(context.Context) { started <- "other" })
+	}()
+	select {
+	case <-admitted:
+		t.Fatal("internal work bypassed bounded admission")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	if err := <-admitted; err != nil {
+		t.Fatal(err)
+	}
+	for count := 0; count < 2; count++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("queued work did not run")
+		}
+	}
+	if err := executor.submit(ctx, "group", &models.Update{ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case item := <-started:
+		t.Fatalf("internal work evicted update deduplication: %s", item)
+	default:
+	}
+}
+
+func TestBotMembershipFreshnessAndRetryCancellation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	groupID := "telegram:-10"
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: groupID, CurrentChatID: -10},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1: testMember(models.ChatMemberTypeAdministrator, false),
+	}}
+	service, err := scheduling.NewService(&recoveryTestRepository{}, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{
+		chats:      chats,
+		authorizer: &authorizer{chats: chats, members: lookup, botID: 1},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		startedAt:  now,
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer func() {
+		runtime.recovery.cancel()
+		runtime.recovery.workers.Wait()
+	}()
+	runtime.recovery.setStatus(groupID, recoveryReady)
+	key := InputKey{GroupID: groupID, UserID: "telegram:20"}
+	if _, err := runtime.inputs.Start(key, InputState{Operation: "edit"}); err != nil {
+		t.Fatal(err)
+	}
+
+	removal := &models.Update{ID: 10, MyChatMember: &models.ChatMemberUpdated{
+		Date:          int(now.Unix()),
+		OldChatMember: *testMember(models.ChatMemberTypeAdministrator, false),
+		NewChatMember: *testMember(models.ChatMemberTypeLeft, false),
+	}}
+	runtime.handleBotMembership(ctx, groupID, removal, 0)
+	if runtime.recovery.status(groupID) != recoveryReady {
+		t.Fatal("stale removal changed readiness despite current administrator status")
+	}
+	if _, err := runtime.inputs.Get(key); err != nil {
+		t.Fatalf("stale removal cleared current input: %v", err)
+	}
+	if len(lookup.calls) != 2 {
+		t.Fatalf("stale bot event and recovery made %d membership checks", len(lookup.calls))
+	}
+
+	lookup.errors = map[int64]error{1: errors.New("temporary failure")}
+	runtime.handleBotMembership(ctx, groupID, removal, 0)
+	if runtime.recovery.status(groupID) != recoveryWaiting {
+		t.Fatal("unverified bot status did not schedule retry")
+	}
+	if _, err := runtime.inputs.Get(key); err != nil {
+		t.Fatal("failed bot lookup cleared group input")
+	}
+	lookup.errors = nil
+	runtime.recovery.recover(ctx, groupID)
+	runtime.recovery.workers.Wait()
+	if runtime.recovery.status(groupID) != recoveryReady || len(runtime.recovery.retries) != 0 {
+		t.Fatal("successful recovery did not cancel the pending retry")
+	}
+
+	removal.ID = 11
+	removal.MyChatMember.Date = int(now.Unix()) + 1
+	runtime.handleBotMembership(ctx, groupID, removal, 10)
+	if runtime.recovery.status(groupID) != recoveryBlocked || len(runtime.recovery.retries) != 0 {
+		t.Fatal("bot removal did not wait for an external state change")
+	}
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("fresh bot removal did not clear group input")
+	}
+
+	lookup.errors = map[int64]error{1: bot.ErrorForbidden}
+	runtime.recovery.recover(ctx, groupID)
+	if runtime.recovery.status(groupID) != recoveryWaiting {
+		t.Fatal("forbidden bot lookup should remain unverified and retry")
+	}
+}
+
+type blockingRecoveryRepository struct {
+	*recoveryTestRepository
+	started chan struct{}
+}
+
+func (repository *blockingRecoveryRepository) FindOpenSessionRecoveryTargets(
+	ctx context.Context,
+) ([]scheduling.OpenSessionRecoveryTarget, error) {
+	close(repository.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type startupTestPoller struct {
+	started chan struct{}
+}
+
+func (poller *startupTestPoller) getUpdates(ctx context.Context, _ int64) ([]json.RawMessage, error) {
+	close(poller.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRuntimeReceivesWhileStartupRecoveryDiscoveryIsBlocked(t *testing.T) {
+	repository := &blockingRecoveryRepository{
+		recoveryTestRepository: &recoveryTestRepository{},
+		started:                make(chan struct{}),
+	}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller := &startupTestPoller{started: make(chan struct{})}
+	runtime := &Runtime{
+		poller:     poller,
+		scheduling: service,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- runtime.Run(ctx) }()
+
+	for _, started := range []<-chan struct{}{repository.started, poller.started} {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("polling or recovery discovery did not start")
+		}
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("runtime shutdown = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not wait for cancelled recovery discovery")
+	}
+}
+
+func TestAuthorizedRequestRecoversBlockedGroup(t *testing.T) {
+	ctx := context.Background()
+	groupID := "telegram:-10"
+	now := time.Now()
+	session, err := scheduling.NewSession("session", groupID, "Meeting", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeRange, err := scheduling.NewTimeRange(now.Add(time.Hour), now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SubmitAvailability("telegram:21", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	service, err := scheduling.NewService(
+		&recoveryTestRepository{session: session}, time.Now, func() string { return "new" },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: groupID, CurrentChatID: -10, NotificationMode: NotificationOff},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1:  testMember(models.ChatMemberTypeAdministrator, false),
+		20: testMember(models.ChatMemberTypeLeft, false),
+		21: testMember(models.ChatMemberTypeLeft, false),
+	}}
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats:      chats,
+		authorizer: &authorizer{chats: chats, members: lookup, botID: 1},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+	runtime.recovery.setStatus(groupID, recoveryBlocked)
+
+	update := &models.Update{ID: 1, CallbackQuery: &models.CallbackQuery{
+		ID:   "callback",
+		From: models.User{ID: 20},
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{
+			Chat: models.Chat{ID: -10, Type: models.ChatTypeGroup},
+		}},
+	}}
+	runtime.handleUpdate(ctx, groupID, update)
+	if runtime.recovery.status(groupID) != recoveryBlocked {
+		t.Fatal("unauthorized requester triggered recovery")
+	}
+	if _, exists := session.FindSubmissionByUserID("telegram:21"); !exists {
+		t.Fatal("unauthorized request removed a submission")
+	}
+
+	lookup.members[20] = testMember(models.ChatMemberTypeMember, false)
+	update.ID++
+	runtime.handleUpdate(ctx, groupID, update)
+	if runtime.recovery.status(groupID) != recoveryReady {
+		t.Fatal("authorized request did not restore readiness")
+	}
+	if _, exists := session.FindSubmissionByUserID("telegram:21"); exists {
+		t.Fatal("group became ready without reconciling its submitters")
+	}
+	if len(messenger.callbacks) != 2 || messenger.callbacks[1].Text != "This action is not available yet." {
+		t.Fatalf("callback responses = %+v", messenger.callbacks)
+	}
+}
+
+func TestUncertainBotInterruptionReconcilesReadyGroup(t *testing.T) {
+	ctx := context.Background()
+	groupID := "telegram:-10"
+	now := time.Now()
+	session, err := scheduling.NewSession("session", groupID, "Meeting", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeRange, err := scheduling.NewTimeRange(now.Add(time.Hour), now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SubmitAvailability("telegram:21", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	service, err := scheduling.NewService(
+		&recoveryTestRepository{session: session}, time.Now, func() string { return "new" },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: groupID, CurrentChatID: -10, NotificationMode: NotificationOff},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1:  testMember(models.ChatMemberTypeAdministrator, false),
+		21: testMember(models.ChatMemberTypeLeft, false),
+	}}
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats:      chats,
+		authorizer: &authorizer{chats: chats, members: lookup, botID: 1},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		startedAt:  now,
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+	runtime.recovery.setStatus(groupID, recoveryReady)
+
+	update := &models.Update{ID: 1, MyChatMember: &models.ChatMemberUpdated{
+		Date:          int(now.Unix()),
+		OldChatMember: *testMember(models.ChatMemberTypeAdministrator, false),
+		NewChatMember: *testMember(models.ChatMemberTypeLeft, false),
+	}}
+	runtime.handleBotMembership(ctx, groupID, update, 0)
+	if runtime.recovery.status(groupID) != recoveryReady {
+		t.Fatal("group did not become ready after reconciliation")
+	}
+	if _, exists := session.FindSubmissionByUserID("telegram:21"); exists {
+		t.Fatal("uncertain interruption did not reconcile the ready group")
+	}
+	if len(messenger.messages) != 0 {
+		t.Fatal("uncertain bot event produced a welcome or disabled notification")
+	}
+}
