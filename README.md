@@ -75,17 +75,22 @@ when updating the bundle; it also contains the required GeoNames attribution.
 
 ## SQLite Persistence
 
-Open the repository with `sqlite.Open(path)` and close it when finished. Opening
-initializes the schema automatically; `:memory:` creates a private in-memory
-database. The SQLite driver requires a C compiler and CGO enabled.
+Open the database with `sqlite.Open(path)` and construct the Scheduling and
+Telegram repositories with `sqlite.NewSessionRepository(database)` and
+`sqlite.NewChatRepository(database)`. The composition root closes the database
+after both repositories stop using it. Opening initializes the schema
+automatically; `:memory:` creates a private in-memory database shared by both
+repositories. The SQLite driver requires a C compiler and CGO enabled.
 
-The schema stores Sessions, availability submissions, and their time ranges.
+The schema stores Sessions, availability submissions, their time ranges, and
+Telegram chat identity and group settings in separate tables.
 There is no membership roster or submission-status column. A partial unique
 index enforces the Open Session limit across concurrent writers. Updates and
 deletion operate on a specific Session ID; updates never recreate missing
 Sessions. Callers must supply globally unique IDs and never reuse deleted IDs.
 
 Timestamps are stored in UTC using SQLite's native date-time format. Persisted
-timestamps must have a UTC year from 0000 through 9999. The application has not
-been deployed, and the schema uses one initial migration for fresh databases.
-Older development schemas are unsupported; use a new database file.
+timestamps must have a UTC year from 0000 through 9999. Versioned migrations run
+automatically, including upgrades from the initial Scheduling schema. Unversioned
+development schemas are unsupported; use a new database file. The Telegram group
+table stores the initial and current Chat IDs, language, and notification mode.

@@ -938,7 +938,7 @@ Existing Sessions and group settings must remain accessible following migration.
 
 The migration must not create an unrelated scheduling group or invalidate the immutable GroupID of existing Sessions.
 
-Process observed migration messages in reception order, update the mapping before admitting subsequent work, and route old queued and new work through the same GroupID. Retain enough identity information to handle repeated old- or new-Chat-ID migration messages idempotently; reject mapping conflicts without merging groups. Queued work uses the current Chat ID for API requests. Automatic recovery of missed migration events is out of scope.
+Process observed migration messages in reception order, update the mapping before admitting subsequent work, and route old queued and new work through the same GroupID. Store the initial and current Chat IDs in the group record, so either endpoint of the observed Group-to-Supergroup migration can be resolved and duplicate messages handled idempotently. Reject mapping conflicts without merging groups. Queued work uses the current Chat ID for API requests. Separate migration history and automatic recovery of missed migration events are out of scope.
 
 ## 18. Telegram Library and Update Reception
 

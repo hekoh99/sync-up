@@ -272,11 +272,18 @@ application retry loop or optimistic version field.
 
 ## 7. SQLite Implementation
 
-`sqlite.Open(path)` applies the single initial migration and opens the repository;
-`Close()` releases it. `:memory:` uses a private database and one connection.
+`sqlite.Open(path)` opens a database owner and applies the versioned migrations;
+its `Close()` releases the connections. `:memory:` uses a private database and one connection.
 File databases use WAL, an immediate-transaction writer connection, and a
 read-only pool with deferred snapshot transactions. A busy timeout handles
 ordinary lock contention.
+
+The composition root constructs the Scheduling and Telegram repositories as
+peers with `sqlite.NewSessionRepository(database)` and
+`sqlite.NewChatRepository(database)`. They borrow the database's connections;
+callers must stop using both repositories before closing the database. Telegram
+identity and settings use a separate table and are not part of the Scheduling
+repository interface. The Telegram package owns its repository interface.
 
 The schema contains:
 
@@ -303,8 +310,9 @@ Invalid stored data fails restoration rather than bypassing domain invariants.
 
 Timestamps use native SQLite date-time columns in UTC. The repository restricts
 persisted UTC years to 0000 through 9999; this is a storage restriction, not a
-domain scheduling window. The application has not been deployed. Its consolidated
-initial schema supports fresh databases, with no legacy-schema conversion path.
+domain scheduling window. The initial Scheduling schema and subsequent versioned
+migrations support fresh databases and upgrades from previously applied versions.
+Unversioned legacy development schemas remain unsupported.
 
 ## 8. Errors and Observable Absence
 

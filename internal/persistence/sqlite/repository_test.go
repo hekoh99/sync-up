@@ -9,9 +9,29 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hekoh99/sync-up/internal/adapter/telegram"
 	"github.com/hekoh99/sync-up/internal/scheduling"
 	"gorm.io/gorm"
 )
+
+// testSessionRepository associates each test repository with its database owner.
+type testSessionRepository struct {
+	*Repository
+	database *Database
+}
+
+func openTestRepository(path string) (*testSessionRepository, error) {
+	database, err := Open(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return &testSessionRepository{Repository: NewSessionRepository(database), database: database}, nil
+}
+
+func (repository *testSessionRepository) Close() error {
+	return repository.database.Close()
+}
 
 func requireKind(t *testing.T, err error, kind scheduling.ErrorKind) {
 	t.Helper()
@@ -25,7 +45,7 @@ func requireKind(t *testing.T, err error, kind scheduling.ErrorKind) {
 func TestRecoveryTargetsAndSessionBoundDeparture(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "recovery.sqlite")
-	repository, err := Open(path)
+	repository, err := openTestRepository(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +90,7 @@ func TestRecoveryTargetsAndSessionBoundDeparture(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	repository, err = Open(path)
+	repository, err = openTestRepository(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +182,7 @@ func TestRelationalPersistenceAndIsolation(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "schedule db.sqlite")
 
-	repository, err := Open(path)
+	repository, err := openTestRepository(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +229,7 @@ func TestRelationalPersistenceAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	repository, err = Open(path)
+	repository, err = openTestRepository(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +269,7 @@ func TestRelationalPersistenceAndIsolation(t *testing.T) {
 
 func TestAtomicUpdatesAndSubmissionState(t *testing.T) {
 	ctx := context.Background()
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,13 +352,13 @@ func TestConcurrentUpdatesAcrossRepositories(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "concurrent.sqlite")
 
-	first, err := Open(path)
+	first, err := openTestRepository(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
 
-	second, err := Open(path)
+	second, err := openTestRepository(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +405,7 @@ func TestConcurrentUpdatesAcrossRepositories(t *testing.T) {
 
 func TestServiceWithRelationalRepository(t *testing.T) {
 	ctx := context.Background()
-	repository, err := Open(filepath.Join(t.TempDir(), "service.sqlite"))
+	repository, err := openTestRepository(filepath.Join(t.TempDir(), "service.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,7 +456,7 @@ func TestServiceWithRelationalRepository(t *testing.T) {
 
 func TestTimestampPrecisionAndOrdering(t *testing.T) {
 	ctx := context.Background()
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +535,7 @@ func TestTimestampPrecisionAndOrdering(t *testing.T) {
 
 func TestReconstitutedSessionWithoutSubmissions(t *testing.T) {
 	ctx := context.Background()
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +575,7 @@ func TestReconstitutedSessionWithoutSubmissions(t *testing.T) {
 }
 
 func TestTimestampConstraints(t *testing.T) {
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -592,7 +612,7 @@ func TestTimestampConstraints(t *testing.T) {
 
 func TestFullAggregateReplacement(t *testing.T) {
 	ctx := context.Background()
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,7 +680,7 @@ func TestFullAggregateReplacement(t *testing.T) {
 
 func TestBatchWritesAndReads(t *testing.T) {
 	ctx := context.Background()
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -749,7 +769,7 @@ func TestConcurrentRepositoryInitialization(t *testing.T) {
 
 	for i := 0; i < 2; i++ {
 		go func() {
-			repository, err := Open(path)
+			repository, err := openTestRepository(path)
 			if err == nil {
 				err = repository.Close()
 			}
@@ -764,20 +784,20 @@ func TestConcurrentRepositoryInitialization(t *testing.T) {
 		}
 	}
 
-	repository, err := Open(path)
+	repository, err := openTestRepository(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer repository.Close()
 
 	var count int
-	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 1 {
+	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 2 {
 		t.Fatalf("migration count: %d, %v", count, err)
 	}
 }
 
 func TestUnsupportedTimestampsAreRejected(t *testing.T) {
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -820,7 +840,7 @@ func TestOpenRelativePathWithSpecialCharacters(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(directory, name)
-			repository, err := Open(path)
+			repository, err := openTestRepository(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -850,7 +870,7 @@ func TestWALReadSnapshotDoesNotBlockWriter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	repository, err := Open(filepath.Join(t.TempDir(), "wal.sqlite"))
+	repository, err := openTestRepository(filepath.Join(t.TempDir(), "wal.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -921,13 +941,13 @@ func TestWALReadSnapshotDoesNotBlockWriter(t *testing.T) {
 }
 
 func TestInMemoryDatabaseUsesPrivateSinglePool(t *testing.T) {
-	first, err := Open(":memory:")
+	first, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
 
-	second, err := Open(":memory:")
+	second, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -955,7 +975,7 @@ func TestInMemoryDatabaseUsesPrivateSinglePool(t *testing.T) {
 }
 
 func TestGroupIdentityCannotChangeDuringUpdate(t *testing.T) {
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -996,7 +1016,7 @@ func TestRepositoryRejectsInvalidSubmissions(t *testing.T) {
 		{name: "invalid time zone", timeZone: "Invalid/Zone", hasRange: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repository, err := Open(":memory:")
+			repository, err := openTestRepository(":memory:")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1034,7 +1054,7 @@ func TestRepositoryRejectsInvalidSubmissions(t *testing.T) {
 
 func TestRangeInsertFailureRollsBackAggregate(t *testing.T) {
 	ctx := context.Background()
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1094,7 +1114,7 @@ func TestSubmissionForeignKeysAndCascades(t *testing.T) {
 	for _, target := range []string{"submission", "session"} {
 		t.Run(target, func(t *testing.T) {
 			ctx := context.Background()
-			repository, err := Open(":memory:")
+			repository, err := openTestRepository(":memory:")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1192,7 +1212,7 @@ func TestReconstitutionRejectsInvalidStoredRanges(t *testing.T) {
 
 func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
 	ctx := context.Background()
-	repository, err := Open(":memory:")
+	repository, err := openTestRepository(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1274,5 +1294,272 @@ func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
 	}
 	if err := repository.writeDB.QueryRow("SELECT COUNT(*) FROM availability_ranges").Scan(&count); err != nil || count != 0 {
 		t.Fatalf("service deletion retained ranges: %d, %v", count, err)
+	}
+}
+
+func TestChatRepositoryPersistenceAndMigration(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "groups.sqlite")
+	database, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chats := NewChatRepository(database)
+
+	group, err := chats.RegisterChat(ctx, -123)
+	if err != nil || group.GroupID != "telegram:-123" || group.CurrentChatID != -123 ||
+		group.Language != telegram.LanguageEnglish || group.NotificationMode != telegram.NotificationDefault {
+		t.Fatalf("registered group = %+v, %v", group, err)
+	}
+
+	service, err := scheduling.NewService(NewSessionRepository(database), time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CreateSession(ctx, group.GroupID, "telegram:1", "Meeting"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := chats.SetLanguage(ctx, group.GroupID, telegram.LanguageKorean); err != nil {
+		t.Fatal(err)
+	}
+	if err := chats.SetNotificationMode(ctx, group.GroupID, telegram.NotificationSilent); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := chats.MigrateChat(ctx, -123, -100123)
+	if err != nil || migrated.GroupID != group.GroupID || migrated.CurrentChatID != -100123 ||
+		migrated.Language != telegram.LanguageKorean || migrated.NotificationMode != telegram.NotificationSilent {
+		t.Fatalf("migrated group = %+v, %v", migrated, err)
+	}
+
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	chats = NewChatRepository(database)
+
+	for _, chatID := range []int64{-123, -100123} {
+		found, err := chats.FindByChatID(ctx, chatID)
+		if err != nil || found != migrated {
+			t.Fatalf("resolve %d = %+v, %v", chatID, found, err)
+		}
+	}
+
+	found, err := chats.FindByGroupID(ctx, group.GroupID)
+	if err != nil || found != migrated {
+		t.Fatalf("resolve group = %+v, %v", found, err)
+	}
+
+	service, err = scheduling.NewService(NewSessionRepository(database), time.Now, func() string { return "unused" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, err := service.GetOpenSession(ctx, found.GroupID)
+	if err != nil || open == nil || open.SessionID != "session" {
+		t.Fatalf("existing session after migration = %+v, %v", open, err)
+	}
+
+	registered, err := chats.RegisterChat(ctx, -123)
+	if err != nil || registered != migrated {
+		t.Fatalf("historical chat registration = %+v, %v", registered, err)
+	}
+}
+
+func TestChatRepositoryMigrationConflictsAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	if database.writeDB != database.readDB {
+		t.Fatal("in-memory repositories must share the same connection pool")
+	}
+	chats := NewChatRepository(database)
+
+	group, err := chats.RegisterChat(ctx, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := chats.RegisterChat(ctx, -2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := chats.MigrateChat(ctx, -1, -2); !errors.Is(err, telegram.ErrChatMappingConflict) {
+		t.Fatalf("merging unrelated groups = %v", err)
+	}
+	if _, err := chats.MigrateChat(ctx, -1, -101); err != nil {
+		t.Fatal(err)
+	}
+	duplicate, err := chats.MigrateChat(ctx, -1, -101)
+	if err != nil || duplicate.CurrentChatID != -101 {
+		t.Fatalf("duplicate migration = %+v, %v", duplicate, err)
+	}
+	if _, err := chats.MigrateChat(ctx, -1, -103); !errors.Is(err, telegram.ErrChatMappingConflict) {
+		t.Fatalf("outdated migration = %v", err)
+	}
+	if _, err := chats.MigrateChat(ctx, -101, -2); !errors.Is(err, telegram.ErrChatMappingConflict) {
+		t.Fatalf("migration into another group's initial chat = %v", err)
+	}
+	if _, err := chats.MigrateChat(ctx, -2, -1); !errors.Is(err, telegram.ErrChatMappingConflict) {
+		t.Fatalf("migration into an already migrated group's initial chat = %v", err)
+	}
+	if _, err := chats.FindByChatID(ctx, -103); !errors.Is(err, telegram.ErrChatNotFound) {
+		t.Fatalf("conflicting migration created mapping: %v", err)
+	}
+
+	unchanged, err := chats.FindByGroupID(ctx, other.GroupID)
+	if err != nil || unchanged != other {
+		t.Fatalf("unrelated group changed: %+v, %v", unchanged, err)
+	}
+	current, err := chats.FindByGroupID(ctx, group.GroupID)
+	if err != nil || current.CurrentChatID != -101 {
+		t.Fatalf("current group = %+v, %v", current, err)
+	}
+}
+
+func TestChatRepositoryRollsBackMigrationAndValidatesSettings(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	chats := NewChatRepository(database)
+	group, err := chats.RegisterChat(ctx, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = database.writeDB.ExecContext(ctx, `
+		CREATE TRIGGER reject_chat_move BEFORE UPDATE OF current_chat_id ON telegram_groups
+		BEGIN SELECT RAISE(ABORT, 'test failure'); END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chats.MigrateChat(ctx, -1, -101); err == nil {
+		t.Fatal("migration unexpectedly succeeded")
+	}
+	if _, err := chats.FindByChatID(ctx, -101); !errors.Is(err, telegram.ErrChatNotFound) {
+		t.Fatalf("failed migration retained a new chat mapping: %v", err)
+	}
+	current, err := chats.FindByGroupID(ctx, group.GroupID)
+	if err != nil || current != group {
+		t.Fatalf("failed migration changed group: %+v, %v", current, err)
+	}
+
+	if err := chats.SetLanguage(ctx, group.GroupID, "fr"); !errors.Is(err, telegram.ErrInvalidChatSettings) {
+		t.Fatalf("invalid language = %v", err)
+	}
+	if err := chats.SetNotificationMode(ctx, group.GroupID, "loud"); !errors.Is(err, telegram.ErrInvalidChatSettings) {
+		t.Fatalf("invalid notification mode = %v", err)
+	}
+	if err := chats.SetLanguage(ctx, "telegram:-missing", telegram.LanguageEnglish); !errors.Is(err, telegram.ErrChatNotFound) {
+		t.Fatalf("missing group setting = %v", err)
+	}
+	if _, err := chats.RegisterChat(ctx, 42); !errors.Is(err, telegram.ErrInvalidChatSettings) {
+		t.Fatalf("private chat registration = %v", err)
+	}
+}
+
+func TestChatRepositoryConcurrentRegistrationAndMigration(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "concurrent-groups.sqlite")
+	firstDatabase, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstDatabase.Close()
+
+	secondDatabase, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondDatabase.Close()
+
+	first := NewChatRepository(firstDatabase)
+	second := NewChatRepository(secondDatabase)
+
+	repositories := []*ChatRepository{first, second}
+	registrationResults := make(chan error, len(repositories))
+	for _, repository := range repositories {
+		go func() {
+			group, err := repository.RegisterChat(ctx, -44)
+			if err == nil && group.GroupID != "telegram:-44" {
+				err = errors.New("registration returned unexpected GroupID")
+			}
+			registrationResults <- err
+		}()
+	}
+	for range repositories {
+		if err := <-registrationResults; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	settingResults := make(chan error, 2)
+	go func() {
+		settingResults <- first.SetLanguage(ctx, "telegram:-44", telegram.LanguageKorean)
+	}()
+	go func() {
+		settingResults <- second.SetNotificationMode(ctx, "telegram:-44", telegram.NotificationOff)
+	}()
+	for index := 0; index < 2; index++ {
+		if err := <-settingResults; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	migrationResults := make(chan error, 2)
+	for index, repository := range repositories {
+		newChatID := int64(-4401 - index)
+		go func() {
+			_, err := repository.MigrateChat(ctx, -44, newChatID)
+			migrationResults <- err
+		}()
+	}
+
+	var successes, conflicts int
+	for range repositories {
+		err := <-migrationResults
+		if err == nil {
+			successes++
+		} else if errors.Is(err, telegram.ErrChatMappingConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected migration error: %v", err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("migration outcomes: %d successes, %d conflicts", successes, conflicts)
+	}
+
+	group, err := first.FindByChatID(ctx, -44)
+	if err != nil || (group.CurrentChatID != -4401 && group.CurrentChatID != -4402) {
+		t.Fatalf("current group = %+v, %v", group, err)
+	}
+	if group.Language != telegram.LanguageKorean || group.NotificationMode != telegram.NotificationOff {
+		t.Fatalf("concurrent setting updates were lost: %+v", group)
+	}
+	for _, chatID := range []int64{-4401, -4402} {
+		resolved, err := first.FindByChatID(ctx, chatID)
+		if chatID == group.CurrentChatID {
+			if err != nil || resolved.GroupID != group.GroupID {
+				t.Fatalf("winning chat mapping = %+v, %v", resolved, err)
+			}
+		} else if !errors.Is(err, telegram.ErrChatNotFound) {
+			t.Fatalf("losing chat mapping persisted: %+v, %v", resolved, err)
+		}
 	}
 }
