@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1197,11 +1198,20 @@ func TestRuntimeRunWithTelegramHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	chats := &testRuntimeChats{groups: make(map[int64]ChatGroup)}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1:  testMember(models.ChatMemberTypeAdministrator, false),
+		10: testMember(models.ChatMemberTypeMember, false),
+	}}
 	runtime := &Runtime{
 		chats:     chats,
 		messenger: messenger,
 		poller:    &updatePoller{client: server.Client(), endpoint: server.URL + "/getUpdates"},
 		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1235,6 +1245,9 @@ func TestRuntimeRunWithTelegramHTTP(t *testing.T) {
 	case response := <-responses:
 		t.Fatalf("group scheduling response was exposed prematurely: %s", response)
 	default:
+	}
+	if len(lookup.calls) != 2 || lookup.calls[0].UserID != 1 || lookup.calls[1].UserID != 10 {
+		t.Fatalf("callback did not verify the bot and sender: %+v", lookup.calls)
 	}
 }
 
@@ -1319,5 +1332,302 @@ func TestRateLimitRetryIsBounded(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || attempts != 1 {
 		t.Fatalf("cancelled retry: %d attempts, %v", attempts, err)
+	}
+}
+
+type testMemberLookup struct {
+	members map[int64]*models.ChatMember
+	errors  map[int64]error
+	calls   []bot.GetChatMemberParams
+}
+
+func (lookup *testMemberLookup) GetChatMember(
+	ctx context.Context,
+	params *bot.GetChatMemberParams,
+) (*models.ChatMember, error) {
+	lookup.calls = append(lookup.calls, *params)
+	if err := lookup.errors[params.UserID]; err != nil {
+		return nil, err
+	}
+	return lookup.members[params.UserID], nil
+}
+
+func testMember(status models.ChatMemberType, restrictedMember bool) *models.ChatMember {
+	member := &models.ChatMember{Type: status}
+	switch status {
+	case models.ChatMemberTypeOwner:
+		member.Owner = &models.ChatMemberOwner{}
+	case models.ChatMemberTypeAdministrator:
+		member.Administrator = &models.ChatMemberAdministrator{}
+	case models.ChatMemberTypeMember:
+		member.Member = &models.ChatMemberMember{}
+	case models.ChatMemberTypeRestricted:
+		member.Restricted = &models.ChatMemberRestricted{IsMember: restrictedMember}
+	case models.ChatMemberTypeLeft:
+		member.Left = &models.ChatMemberLeft{}
+	case models.ChatMemberTypeBanned:
+		member.Banned = &models.ChatMemberBanned{}
+	}
+	return member
+}
+
+func testGroupMessage(chatID, userID int64) *models.Update {
+	return &models.Update{
+		Message: &models.Message{
+			Chat: models.Chat{ID: chatID, Type: models.ChatTypeGroup},
+			From: &models.User{ID: userID},
+		},
+	}
+}
+
+func TestAuthorizationChecksCurrentMembershipAndAdmin(t *testing.T) {
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: "telegram:-10", CurrentChatID: -1010},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1:  testMember(models.ChatMemberTypeAdministrator, false),
+		20: testMember(models.ChatMemberTypeMember, false),
+	}}
+	authorization := &authorizer{chats: chats, members: lookup, botID: 1}
+	update := testGroupMessage(-10, 20)
+
+	member, err := authorization.authorize(context.Background(), update, false)
+	if err != nil || member.GroupID != "telegram:-10" || member.UserID != "telegram:20" || member.ChatID != -1010 {
+		t.Fatalf("authorized member = %+v, %v", member, err)
+	}
+	if len(lookup.calls) != 2 || lookup.calls[0].ChatID != int64(-1010) ||
+		lookup.calls[0].UserID != 1 || lookup.calls[1].ChatID != int64(-1010) || lookup.calls[1].UserID != 20 {
+		t.Fatalf("membership checks did not use current chat and actual sender: %+v", lookup.calls)
+	}
+
+	if _, err := authorization.authorize(context.Background(), update, true); !errors.Is(err, ErrGroupAdminRequired) {
+		t.Fatalf("ordinary member changing settings = %v", err)
+	}
+	for _, status := range []models.ChatMemberType{models.ChatMemberTypeOwner, models.ChatMemberTypeAdministrator} {
+		lookup.members[20] = testMember(status, false)
+		if _, err := authorization.authorize(context.Background(), update, true); err != nil {
+			t.Fatalf("administrator %s rejected: %v", status, err)
+		}
+	}
+
+	lookup.members[20] = testMember(models.ChatMemberTypeRestricted, true)
+	if _, err := authorization.authorize(context.Background(), update, false); err != nil {
+		t.Fatalf("restricted current member rejected: %v", err)
+	}
+	lookup.members[20] = testMember(models.ChatMemberTypeRestricted, false)
+	if _, err := authorization.authorize(context.Background(), update, false); !errors.Is(err, ErrGroupMembershipRequired) {
+		t.Fatalf("restricted nonmember = %v", err)
+	}
+	for _, status := range []models.ChatMemberType{models.ChatMemberTypeLeft, models.ChatMemberTypeBanned} {
+		lookup.members[20] = testMember(status, false)
+		if _, err := authorization.authorize(context.Background(), update, false); !errors.Is(err, ErrGroupMembershipRequired) {
+			t.Fatalf("departed status %s = %v", status, err)
+		}
+	}
+
+	lookup.members[20] = testMember(models.ChatMemberTypeMember, false)
+	lookup.members[1] = testMember(models.ChatMemberTypeMember, false)
+	if _, err := authorization.authorize(context.Background(), update, false); !errors.Is(err, ErrBotAdminRequired) {
+		t.Fatalf("bot without administrator status = %v", err)
+	}
+	lookup.members[1] = testMember(models.ChatMemberTypeAdministrator, false)
+	lookup.errors = map[int64]error{1: errors.New("temporary bot lookup failure")}
+	if _, err := authorization.authorize(context.Background(), update, false); !errors.Is(err, ErrAuthorizationUnavailable) {
+		t.Fatalf("failed bot membership lookup = %v", err)
+	}
+	lookup.errors = map[int64]error{20: errors.New("temporary lookup failure")}
+	if _, err := authorization.authorize(context.Background(), update, false); !errors.Is(err, ErrAuthorizationUnavailable) {
+		t.Fatalf("failed membership lookup = %v", err)
+	}
+	lookup.errors = nil
+	lookup.members[20] = &models.ChatMember{Type: models.ChatMemberTypeRestricted}
+	if _, err := authorization.authorize(context.Background(), update, false); !errors.Is(err, ErrAuthorizationUnavailable) {
+		t.Fatalf("incomplete membership result = %v", err)
+	}
+}
+
+func TestAuthorizationRejectsUnsupportedIdentities(t *testing.T) {
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: "telegram:-10", CurrentChatID: -10},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{}}
+	authorization := &authorizer{chats: chats, members: lookup, botID: 1}
+
+	anonymous := testGroupMessage(-10, 20)
+	anonymous.Message.SenderChat = &models.Chat{ID: -10, Type: models.ChatTypeGroup}
+	botSender := testGroupMessage(-10, 20)
+	botSender.Message.From.IsBot = true
+	missingSender := testGroupMessage(-10, 20)
+	missingSender.Message.From = nil
+	privateChat := testGroupMessage(-10, 20)
+	privateChat.Message.Chat.Type = models.ChatTypePrivate
+
+	for _, update := range []*models.Update{nil, anonymous, botSender, missingSender, privateChat} {
+		if _, err := authorization.authorize(context.Background(), update, false); !errors.Is(err, ErrIdentityUnavailable) {
+			t.Fatalf("unsupported identity = %v", err)
+		}
+	}
+	if len(lookup.calls) != 0 {
+		t.Fatal("unsupported identities triggered membership lookups")
+	}
+}
+
+func TestAuthorizationUsesCallbackSender(t *testing.T) {
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: "telegram:-10", CurrentChatID: -10},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1:  testMember(models.ChatMemberTypeAdministrator, false),
+		20: testMember(models.ChatMemberTypeMember, false),
+		21: testMember(models.ChatMemberTypeMember, false),
+	}}
+	authorization := &authorizer{chats: chats, members: lookup, botID: 1}
+	update := &models.Update{CallbackQuery: &models.CallbackQuery{
+		From: models.User{ID: 20},
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{
+			Chat: models.Chat{ID: -10, Type: models.ChatTypeSupergroup},
+			From: &models.User{ID: 1, IsBot: true},
+		}},
+	}}
+
+	member, err := authorization.authorize(context.Background(), update, false)
+	if err != nil || member.UserID != "telegram:20" || member.GroupID != "telegram:-10" {
+		t.Fatalf("callback sender = %+v, %v", member, err)
+	}
+	if lookup.calls[len(lookup.calls)-1].UserID != 20 {
+		t.Fatal("callback used the message author instead of the callback sender")
+	}
+
+	update.CallbackQuery.From.ID = 21
+	member, err = authorization.authorize(context.Background(), update, false)
+	if err != nil || member.UserID != "telegram:21" {
+		t.Fatalf("another current member = %+v, %v", member, err)
+	}
+
+	lookup.members[21] = testMember(models.ChatMemberTypeLeft, false)
+	if _, err := authorization.authorize(context.Background(), update, false); !errors.Is(err, ErrGroupMembershipRequired) {
+		t.Fatalf("departed callback sender = %v", err)
+	}
+}
+
+func TestSessionErrorMessageHidesInaccessibleAndMissingSessions(t *testing.T) {
+	for _, kind := range []scheduling.ErrorKind{scheduling.NotFound, scheduling.Forbidden} {
+		err := fmt.Errorf("session lookup: %w", &scheduling.Error{Kind: kind})
+		if message := sessionErrorMessage(err); message != "This session is unavailable." {
+			t.Fatalf("session error %s = %q", kind, message)
+		}
+	}
+
+	if message := sessionErrorMessage(errors.New("private internal error")); message != "Unable to complete this action. Please try again." {
+		t.Fatalf("unexpected error message = %q", message)
+	}
+}
+
+func TestAuthorizationUsesTelegramMemberAPI(t *testing.T) {
+	type memberRequest struct {
+		chatID string
+		userID string
+	}
+	requests := make(chan memberRequest, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if !strings.HasSuffix(request.URL.Path, "/getChatMember") {
+			t.Errorf("unexpected Telegram method: %s", request.URL.Path)
+			return
+		}
+		if err := request.ParseMultipartForm(1024 * 1024); err != nil {
+			t.Errorf("parse membership request: %v", err)
+			return
+		}
+
+		userID := request.FormValue("user_id")
+		requests <- memberRequest{chatID: request.FormValue("chat_id"), userID: userID}
+		if userID == "1" {
+			_, _ = io.WriteString(writer, `{"ok":true,"result":{"status":"administrator","user":{"id":1,"is_bot":true,"first_name":"Bot"}}}`)
+			return
+		}
+		_, _ = io.WriteString(writer, `{"ok":true,"result":{"status":"restricted","user":{"id":20,"is_bot":false,"first_name":"User"},"is_member":true}}`)
+	}))
+	defer server.Close()
+
+	client, err := bot.New(
+		"1:test",
+		bot.WithSkipGetMe(),
+		bot.WithServerURL(server.URL),
+		bot.WithHTTPClient(time.Second, server.Client()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: "telegram:-10", CurrentChatID: -1010},
+	}}
+	authorization := &authorizer{chats: chats, members: client, botID: client.ID()}
+	member, err := authorization.authorize(context.Background(), testGroupMessage(-10, 20), false)
+	if err != nil || member.ChatID != -1010 {
+		t.Fatalf("Telegram membership authorization = %+v, %v", member, err)
+	}
+
+	for _, userID := range []string{"1", "20"} {
+		select {
+		case request := <-requests:
+			if request.chatID != "-1010" || request.userID != userID {
+				t.Fatalf("membership request = %+v, want current chat and user %s", request, userID)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Telegram membership lookup was not made")
+		}
+	}
+}
+
+func TestRuntimeAcknowledgesUnauthorizedGroupCallback(t *testing.T) {
+	messages := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if err := request.ParseMultipartForm(1024 * 1024); err != nil {
+			t.Errorf("parse callback response: %v", err)
+			return
+		}
+		messages <- request.FormValue("text")
+		_, _ = io.WriteString(writer, `{"ok":true,"result":true}`)
+	}))
+	defer server.Close()
+
+	messenger, err := bot.New(
+		"1:test",
+		bot.WithSkipGetMe(),
+		bot.WithServerURL(server.URL),
+		bot.WithHTTPClient(time.Second, server.Client()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: "telegram:-10", CurrentChatID: -10},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1:  testMember(models.ChatMemberTypeAdministrator, false),
+		20: testMember(models.ChatMemberTypeLeft, false),
+	}}
+	runtime := &Runtime{
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		authorizer: &authorizer{chats: chats, members: lookup, botID: 1},
+	}
+	update := &models.Update{CallbackQuery: &models.CallbackQuery{
+		ID:   "query",
+		From: models.User{ID: 20},
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{
+			Chat: models.Chat{ID: -10, Type: models.ChatTypeGroup},
+		}},
+	}}
+
+	runtime.handleUpdate(context.Background(), "telegram:-10", update)
+	select {
+	case message := <-messages:
+		if message != "You must be a current group member to use this action." {
+			t.Fatalf("unauthorized callback message = %q", message)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("unauthorized callback was not acknowledged")
 	}
 }

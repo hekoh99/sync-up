@@ -15,9 +15,10 @@ handling, irreversible confirmation, and permanent deletion. SQLite enforces one
 Open Session per Group and persists aggregate changes atomically.
 
 Messaging integration is in progress: **Telegram first, followed by KakaoTalk**.
-The Telegram development runtime receives updates through long polling, but
-Scheduling interactions remain unavailable until authorization and membership
-recovery are implemented. The KakaoTalk adapter remains a scaffold.
+The Telegram development runtime receives updates through long polling and
+checks user identity and membership for group callbacks. Scheduling interactions
+remain unavailable until membership recovery is implemented. The KakaoTalk
+adapter remains a scaffold.
 
 ## Documentation
 

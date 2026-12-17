@@ -295,7 +295,8 @@ The actual Telegram Bot runs and receives Updates from multiple groups. The agre
 
 ### Task 08. User Identity and Access Authorization
 
-**Status:** Pending.  
+**Status:** Implemented; Scheduling screens remain gated by Task 09 recovery.
+
 **Original task(s):** 10
 
 **Implementation**
@@ -305,10 +306,10 @@ The actual Telegram Bot runs and receives Updates from multiple groups. The agre
 - Verify current chat membership through `getChatMember`.
 - Verify that the Bot has administrator privileges.
 - Authorize administrator-only settings operations.
-- Verify ownership of user-specific input operations.
+- Provide verified group and user identities for handlers to check ownership of user-specific input operations through the Input State Manager as those flows are implemented.
 - Restrict Scheduling requests from anonymous administrators and Bot accounts. Use stable platform-scoped numeric identifiers, never usernames as identity. All current group members have equal Scheduling permissions; only settings require administrator privileges. No creator-only privilege or explicit participant registration.
 - Deny access when required authorization information cannot be verified.
-- Return the same user-facing response for inaccessible and nonexistent Sessions.
+- At the handler boundary, return the same user-facing response for inaccessible and nonexistent Sessions using Scheduling errors. Session handlers will apply this policy as they are implemented.
 
 - Establish a common authorization boundary before exposing any Scheduling screen or mutation. Resolve group identity before authorization. Verify actual callback sender and current membership independently of button ownership; use current Chat ID. Membership status must account for restricted members who are still members. No public Scheduling UI is exposed in this task.
 
@@ -847,7 +848,7 @@ All essential functionality works together in the actual Telegram environment us
 
 - [x] Task 06. Chat Identity and Settings Persistence
 - [ ] Task 07. Bot Runtime, Ordered Update Reception and Group Execution
-- [ ] Task 08. User Identity and Access Authorization
+- [x] Task 08. User Identity and Access Authorization
 - [ ] Task 09. Group Readiness, Membership Changes, Bot Lifecycle and Recovery
 
 

@@ -39,6 +39,8 @@ type updateSource interface {
 // Scheduling operations before authorization and recovery are implemented.
 type Runtime struct {
 	chats      ChatRepository
+	authorizer *authorizer
+	inputs     *InputStateManager
 	scheduling *scheduling.Service
 	messenger  telegramMessenger
 	poller     updateSource
@@ -62,9 +64,18 @@ func NewRuntime(
 	if err != nil {
 		return nil, errors.New("initialize telegram client")
 	}
+	if messenger.ID() <= 0 {
+		return nil, errors.New("telegram bot token has an invalid user ID")
+	}
 
 	return &Runtime{
-		chats:      chats,
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: messenger,
+			botID:   messenger.ID(),
+		},
+		inputs:     NewInputStateManager(),
 		scheduling: service,
 		messenger:  messenger,
 		poller:     &updatePoller{client: client, endpoint: "https://api.telegram.org/bot" + token + "/getUpdates"},
@@ -268,7 +279,17 @@ func isStartCommand(text string) bool {
 
 func (runtime *Runtime) handleUpdate(ctx context.Context, groupID string, update *models.Update) {
 	if update.CallbackQuery != nil {
-		err := runtime.answerCallback(ctx, update.CallbackQuery.ID)
+		message := "This action is not available yet."
+		chat := updateChat(update)
+		if chat != nil && (chat.Type == models.ChatTypeGroup || chat.Type == models.ChatTypeSupergroup) {
+			if runtime.authorizer == nil {
+				message = authorizationMessage(ErrAuthorizationUnavailable)
+			} else if _, err := runtime.authorizer.authorize(ctx, update, false); err != nil {
+				message = authorizationMessage(err)
+			}
+		}
+
+		err := runtime.answerCallback(ctx, update.CallbackQuery.ID, message)
 		if err != nil {
 			runtime.logger.Warn("telegram callback acknowledgement failed")
 		}
@@ -306,11 +327,11 @@ func (runtime *Runtime) sendGuidance(ctx context.Context, chatID int64) error {
 	return nil
 }
 
-func (runtime *Runtime) answerCallback(ctx context.Context, callbackID string) error {
+func (runtime *Runtime) answerCallback(ctx context.Context, callbackID, message string) error {
 	err := retryRateLimit(ctx, func() error {
 		_, err := runtime.messenger.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
 			CallbackQueryID: callbackID,
-			Text:            "This action is not available yet.",
+			Text:            message,
 		})
 		return err
 	})
