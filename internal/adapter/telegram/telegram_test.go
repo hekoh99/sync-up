@@ -758,8 +758,10 @@ func TestInputStateManagerOwnsAvailabilityEditor(t *testing.T) {
 }
 
 type testRuntimeChats struct {
-	mutex  sync.Mutex
-	groups map[int64]ChatGroup
+	mutex         sync.Mutex
+	groups        map[int64]ChatGroup
+	settingsError error
+	settingWrites int
 }
 
 func (repository *testRuntimeChats) RegisterChat(ctx context.Context, chatID int64) (ChatGroup, error) {
@@ -817,8 +819,45 @@ func (repository *testRuntimeChats) MigrateChat(ctx context.Context, oldChatID, 
 	return group, nil
 }
 
-func (*testRuntimeChats) SetLanguage(context.Context, string, Language) error { return nil }
-func (*testRuntimeChats) SetNotificationMode(context.Context, string, NotificationMode) error {
+func (repository *testRuntimeChats) SetLanguage(_ context.Context, groupID string, language Language) error {
+	repository.mutex.Lock()
+	defer repository.mutex.Unlock()
+
+	repository.settingWrites++
+	if repository.settingsError != nil {
+		return repository.settingsError
+	}
+
+	for chatID, group := range repository.groups {
+		if group.GroupID == groupID {
+			group.Language = language
+			repository.groups[chatID] = group
+		}
+	}
+
+	return nil
+}
+
+func (repository *testRuntimeChats) SetNotificationMode(
+	_ context.Context,
+	groupID string,
+	mode NotificationMode,
+) error {
+	repository.mutex.Lock()
+	defer repository.mutex.Unlock()
+
+	repository.settingWrites++
+	if repository.settingsError != nil {
+		return repository.settingsError
+	}
+
+	for chatID, group := range repository.groups {
+		if group.GroupID == groupID {
+			group.NotificationMode = mode
+			repository.groups[chatID] = group
+		}
+	}
+
 	return nil
 }
 
@@ -1676,6 +1715,7 @@ type recoveryTestMessenger struct {
 	messages  []*bot.SendMessageParams
 	callbacks []*bot.AnswerCallbackQueryParams
 	edits     []*bot.EditMessageTextParams
+	editError error
 }
 
 func (messenger *recoveryTestMessenger) SendMessage(_ context.Context, params *bot.SendMessageParams) (*models.Message, error) {
@@ -1696,6 +1736,10 @@ func (messenger *recoveryTestMessenger) EditMessageText(
 	params *bot.EditMessageTextParams,
 ) (*models.Message, error) {
 	messenger.edits = append(messenger.edits, params)
+	if messenger.editError != nil {
+		return nil, messenger.editError
+	}
+
 	return &models.Message{}, nil
 }
 
@@ -2589,5 +2633,251 @@ func TestConfirmedDetailUsesTruthfulTimezoneFallback(t *testing.T) {
 	}
 	if strings.Contains(view.text, "telegram:20") {
 		t.Fatalf("session detail exposed Task 17 submission details: %q", view.text)
+	}
+}
+
+func TestSettingsAuthorizationLocalizationAndDelivery(t *testing.T) {
+	ctx := context.Background()
+	groupID := "telegram:-10"
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-10: {
+				GroupID:          groupID,
+				CurrentChatID:    -10,
+				Language:         LanguageEnglish,
+				NotificationMode: NotificationDefault,
+			},
+			-20: {
+				GroupID:          "telegram:-20",
+				CurrentChatID:    -20,
+				Language:         LanguageEnglish,
+				NotificationMode: NotificationDefault,
+			},
+		},
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeAdministrator, false),
+			21: testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+	service, err := scheduling.NewService(&recoveryTestRepository{}, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+	runtime.recovery.setStatus(groupID, recoveryReady)
+
+	command := testGroupMessage(-10, 21)
+	command.Message.Text = "/language"
+	runtime.handleUpdate(ctx, groupID, command)
+	if !strings.Contains(messenger.messages[0].Text, "Only group administrators") {
+		t.Fatalf("member settings response = %q", messenger.messages[0].Text)
+	}
+
+	command.Message.From.ID = 20
+	runtime.handleUpdate(ctx, groupID, command)
+	if !strings.Contains(messenger.messages[1].Text, "Group language") {
+		t.Fatalf("language screen = %q", messenger.messages[1].Text)
+	}
+
+	command.Message.Text = "/notifications"
+	runtime.handleUpdate(ctx, groupID, command)
+	if !strings.Contains(messenger.messages[2].Text, "Group notifications") {
+		t.Fatalf("notification screen = %q", messenger.messages[2].Text)
+	}
+
+	callback := &models.Update{
+		ID: 1,
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "settings",
+			From: models.User{ID: 21},
+			Data: "settings:language:ko",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{
+					ID: 4,
+					Chat: models.Chat{
+						ID:   -10,
+						Type: models.ChatTypeGroup,
+					},
+				},
+			},
+		},
+	}
+	runtime.handleUpdate(ctx, groupID, callback)
+	group, err := chats.FindByGroupID(ctx, groupID)
+	if err != nil || group.Language != LanguageEnglish || len(messenger.edits) != 0 {
+		t.Fatal("ordinary member changed group language")
+	}
+
+	callback.ID++
+	callback.CallbackQuery.From.ID = 20
+	runtime.handleUpdate(ctx, groupID, callback)
+	group, err = chats.FindByGroupID(ctx, groupID)
+	if err != nil || group.Language != LanguageKorean {
+		t.Fatal("administrator's language selection was not saved")
+	}
+	if len(messenger.edits) != 1 || !strings.Contains(messenger.edits[0].Text, "그룹 언어") {
+		t.Fatal("language selection did not render in the new language")
+	}
+
+	otherGroup, err := chats.FindByGroupID(ctx, "telegram:-20")
+	if err != nil || otherGroup.Language != LanguageEnglish {
+		t.Fatal("language change affected another group")
+	}
+
+	callback.ID++
+	callback.CallbackQuery.Data = "menu"
+	runtime.handleUpdate(ctx, groupID, callback)
+	if !strings.Contains(messenger.edits[len(messenger.edits)-1].Text, "메인 메뉴") {
+		t.Fatal("existing menu callback did not use the current language")
+	}
+
+	lookup.members[20] = testMember(models.ChatMemberTypeMember, false)
+	callback.ID++
+	callback.CallbackQuery.Data = "settings:notifications:off"
+	runtime.handleUpdate(ctx, groupID, callback)
+	group, _ = chats.FindByGroupID(ctx, groupID)
+	if group.NotificationMode != NotificationDefault {
+		t.Fatal("administrator demotion was not rechecked")
+	}
+
+	lookup.members[20] = testMember(models.ChatMemberTypeAdministrator, false)
+	callback.ID++
+	callback.CallbackQuery.Data = "settings:notifications:silent"
+	runtime.handleUpdate(ctx, groupID, callback)
+	group, _ = chats.FindByGroupID(ctx, groupID)
+	if group.NotificationMode != NotificationSilent {
+		t.Fatal("silent mode was not saved")
+	}
+
+	command.Message.Text = "/menu"
+	runtime.handleUpdate(ctx, groupID, command)
+	if !messenger.messages[len(messenger.messages)-1].DisableNotification {
+		t.Fatal("silent mode did not silence requested group message")
+	}
+
+	messenger.editError = errors.New("temporary edit failure")
+	writesBefore := chats.settingWrites
+	callback.ID++
+	callback.CallbackQuery.Data = "settings:notifications:off"
+	runtime.handleUpdate(ctx, groupID, callback)
+	group, _ = chats.FindByGroupID(ctx, groupID)
+	if group.NotificationMode != NotificationOff {
+		t.Fatal("failed screen refresh lost the successful settings change")
+	}
+	if chats.settingWrites != writesBefore+1 {
+		t.Fatal("failed screen refresh repeated the settings change")
+	}
+	if !strings.Contains(messenger.callbacks[len(messenger.callbacks)-1].Text, "변경") {
+		t.Fatal("failed screen refresh did not acknowledge the successful change")
+	}
+
+	messageCount := len(messenger.messages)
+	runtime.notifyDeparture(ctx, group)
+	if len(messenger.messages) != messageCount {
+		t.Fatal("off mode did not suppress automatic notification")
+	}
+
+	runtime.handleUpdate(ctx, groupID, command)
+	if len(messenger.messages) != messageCount+1 {
+		t.Fatal("off mode suppressed an explicitly requested menu")
+	}
+
+	messenger.editError = nil
+	writesBefore = chats.settingWrites
+	callback.ID++
+	callback.CallbackQuery.Data = "settings:notifications:invalid"
+	runtime.handleUpdate(ctx, groupID, callback)
+	if chats.settingWrites != writesBefore {
+		t.Fatal("invalid notification mode reached persistence")
+	}
+
+	chats.settingsError = errors.New("database unavailable")
+	callback.ID++
+	callback.CallbackQuery.Data = "settings:notifications:default"
+	runtime.handleUpdate(ctx, groupID, callback)
+	group, _ = chats.FindByGroupID(ctx, groupID)
+	if group.NotificationMode != NotificationOff {
+		t.Fatal("failed settings write changed notification mode")
+	}
+
+	chats.settingsError = nil
+	callback.ID++
+	callback.CallbackQuery.Data = "settings:notifications:default"
+	runtime.handleUpdate(ctx, groupID, callback)
+	group, _ = chats.FindByGroupID(ctx, groupID)
+	if group.NotificationMode != NotificationDefault {
+		t.Fatal("default notification mode was not restored")
+	}
+}
+
+func TestLocalizationFallsBackToEnglishAndFormatsValues(t *testing.T) {
+	if got := message(Language("unknown"), msgCurrentSetting, "Silent"); got != "Current: Silent" {
+		t.Fatalf("default language fallback = %q", got)
+	}
+
+	if got := message(LanguageKorean, msgMenuSession, "Meeting", 3); got != "\nMeeting\n제출: 3" {
+		t.Fatalf("localized dynamic message = %q", got)
+	}
+
+	for key := range messageResources[LanguageEnglish] {
+		if _, exists := messageResources[LanguageKorean][key]; !exists {
+			t.Errorf("missing Korean translation for %q", key)
+		}
+	}
+
+	missing := message(LanguageEnglish, messageKey("missing_test_key"))
+	if missing != "[missing translation: missing_test_key]" {
+		t.Fatalf("missing translation was hidden: %q", missing)
+	}
+}
+
+func TestLanguageChoicesUseSupportedNativeNames(t *testing.T) {
+	for _, language := range []Language{LanguageEnglish, LanguageKorean} {
+		group := ChatGroup{
+			Language: language,
+		}
+		view := renderSettings(group, "language")
+		choices := view.keyboard[0]
+
+		if len(choices) != len(supportedLanguages) {
+			t.Fatalf("language %s has %d choices", language, len(choices))
+		}
+
+		for index, supported := range supportedLanguages {
+			if !supported.language.IsSupported() {
+				t.Fatalf("language %s is not accepted", supported.language)
+			}
+
+			if choices[index].Text != supported.nativeName ||
+				choices[index].CallbackData != "settings:language:"+string(supported.language) {
+				t.Fatalf("language choice = %+v", choices[index])
+			}
+		}
+
+		if choices[0].Text != "English" || choices[1].Text != "한국어" {
+			t.Fatalf("language names are not native: %+v", choices)
+		}
+	}
+
+	if Language("unsupported").IsSupported() {
+		t.Fatal("unsupported language was accepted")
 	}
 }

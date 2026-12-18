@@ -210,7 +210,7 @@ func (runtime *Runtime) admit(ctx context.Context, executor *updateExecutor, upd
 		if update.Message != nil {
 			command = runtime.messageCommand(update.Message.Text)
 		}
-		if update.CallbackQuery != nil || command == "start" || command == "menu" || command == "cancel" {
+		if update.CallbackQuery != nil || supportedCommand(command) {
 			return executor.submit(ctx, "private:"+strconv.FormatInt(chat.ID, 10), update)
 		}
 		return nil
@@ -234,12 +234,21 @@ func (runtime *Runtime) admit(ctx context.Context, executor *updateExecutor, upd
 		return err
 	}
 	if update.Message != nil {
-		if command := runtime.messageCommand(update.Message.Text); command != "start" && command != "menu" && command != "cancel" {
+		if command := runtime.messageCommand(update.Message.Text); !supportedCommand(command) {
 			return nil
 		}
 	}
 
 	return executor.submit(ctx, group.GroupID, update)
+}
+
+func supportedCommand(command string) bool {
+	switch command {
+	case "start", "menu", "cancel", "language", "notifications":
+		return true
+	default:
+		return false
+	}
 }
 
 func (runtime *Runtime) admitMigration(

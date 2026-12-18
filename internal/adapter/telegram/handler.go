@@ -16,13 +16,14 @@ func (runtime *Runtime) requestAccess(
 	ctx context.Context,
 	groupID string,
 	update *models.Update,
+	adminRequired bool,
 ) (ChatGroup, authorizedMember, error) {
 	group, err := runtime.chats.FindByGroupID(ctx, groupID)
 	if err != nil {
 		return group, authorizedMember{}, ErrAuthorizationUnavailable
 	}
 
-	member, err := runtime.authorizer.authorize(ctx, update, false)
+	member, err := runtime.authorizer.authorize(ctx, update, adminRequired)
 	if err != nil {
 		if errors.Is(err, ErrBotAdminRequired) {
 			runtime.recovery.setStatus(groupID, recoveryBlocked)
@@ -52,29 +53,28 @@ var errGroupNotReady = errors.New("group recovery is incomplete")
 func requestError(language Language, err error) string {
 	switch {
 	case errors.Is(err, errGroupNotReady):
-		return label(language, "This group is not ready yet. Please try again later.", "그룹을 준비 중입니다. 잠시 후 다시 시도해 주세요.")
+		return message(language, msgGroupNotReady)
 	case errors.Is(err, ErrBotAdminRequired):
-		return label(language,
-			"A group administrator must grant the bot administrator access.",
-			"그룹 관리자가 봇에 관리자 권한을 부여해야 합니다.")
+		return message(language, msgBotAdminRequired)
 	case errors.Is(err, ErrIdentityUnavailable):
-		return label(language, "Your Telegram user identity could not be verified.", "텔레그램 사용자 신원을 확인할 수 없습니다.")
+		return message(language, msgIdentityUnavailable)
 	case errors.Is(err, ErrGroupMembershipRequired):
-		return label(language, "You must be a current group member to use this action.", "현재 그룹 멤버만 사용할 수 있습니다.")
+		return message(language, msgMembershipRequired)
 	case errors.Is(err, ErrGroupAdminRequired):
-		return label(language, "Only group administrators can change this setting.", "그룹 관리자만 설정을 변경할 수 있습니다.")
+		return message(language, msgAdminRequired)
 	default:
-		return label(language, "Unable to verify access. Please try again.", "접근 권한을 확인할 수 없습니다. 다시 시도해 주세요.")
+		return message(language, msgAccessUnavailable)
 	}
 }
 
 func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, update *models.Update) {
 	command := runtime.messageCommand(update.Message.Text)
-	if command != "start" && command != "menu" && command != "cancel" {
+	if !supportedCommand(command) {
 		return
 	}
 
-	group, member, err := runtime.requestAccess(ctx, groupID, update)
+	adminRequired := command == "language" || command == "notifications"
+	group, member, err := runtime.requestAccess(ctx, groupID, update, adminRequired)
 	if err != nil {
 		runtime.sendRequested(ctx, group, update.Message.Chat.ID, requestError(group.Language, err), nil)
 		return
@@ -86,11 +86,17 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 			UserID:  member.UserID,
 		}
 		state, err := runtime.inputs.Get(key)
-		message := label(group.Language, "You have no active input.", "진행 중인 입력이 없습니다.")
+		text := message(group.Language, msgNoActiveInput)
 		if err == nil && runtime.inputs.Remove(key, state.FlowID) == nil {
-			message = label(group.Language, "Your input was cancelled.", "입력을 취소했습니다.")
+			text = message(group.Language, msgInputCancelled)
 		}
-		runtime.sendRequested(ctx, group, member.ChatID, message, nil)
+		runtime.sendRequested(ctx, group, member.ChatID, text, nil)
+		return
+	}
+
+	if adminRequired {
+		view := renderSettings(group, command)
+		runtime.sendRequested(ctx, group, member.ChatID, view.text, view.keyboard)
 		return
 	}
 
@@ -108,7 +114,7 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 	}
 
 	if command == "start" {
-		view.text = label(group.Language, "Welcome to SyncUp!\n\n", "SyncUp에 오신 것을 환영합니다!\n\n") + view.text
+		view.text = message(group.Language, msgWelcome) + view.text
 	}
 
 	runtime.sendRequested(ctx, group, member.ChatID, view.text, view.keyboard)
@@ -125,11 +131,12 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 
 	chat := updateChat(update)
 	if chat == nil || (chat.Type != models.ChatTypeGroup && chat.Type != models.ChatTypeSupergroup) {
-		response = "This action is unavailable."
+		response = message(LanguageEnglish, msgActionUnavailable)
 		return
 	}
 
-	group, _, err := runtime.requestAccess(ctx, groupID, update)
+	adminRequired := strings.HasPrefix(callback.Data, "settings:")
+	group, _, err := runtime.requestAccess(ctx, groupID, update, adminRequired)
 	if err != nil {
 		response = requestError(group.Language, err)
 		return
@@ -137,16 +144,25 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 
 	if len(callback.Data) == 0 || len(callback.Data) > 64 ||
 		!utf8.ValidString(callback.Data) || callback.Message.Message == nil {
-		response = label(group.Language, "This action is unavailable.", "이 동작을 사용할 수 없습니다.")
+		response = message(group.Language, msgActionUnavailable)
 		return
 	}
 
 	parts := strings.Split(callback.Data, ":")
 
 	var view screen
+	updated := false
 	switch {
 	case callback.Data == "menu":
 		view, err = runtime.mainMenu(ctx, group)
+	case len(parts) >= 2 && len(parts) <= 3 && parts[0] == "settings":
+		view, updated, err = runtime.handleSettings(ctx, group, parts)
+		if updated {
+			response = message(group.Language, msgSettingsSaved)
+			if len(parts) == 3 && parts[1] == "language" {
+				response = message(Language(parts[2]), msgSettingsSaved)
+			}
+		}
 	case len(parts) == 2 && parts[0] == "list":
 		var page int
 
@@ -176,9 +192,9 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 
 	if err != nil {
 		if errors.Is(err, errInvalidCallback) {
-			response = label(group.Language, "This action is unavailable.", "이 동작을 사용할 수 없습니다.")
+			response = message(group.Language, msgActionUnavailable)
 		} else if errors.Is(err, errSessionNotAvailable) {
-			response = label(group.Language, "This session is unavailable.", "이 세션을 사용할 수 없습니다.")
+			response = message(group.Language, msgSessionUnavailable)
 		} else {
 			runtime.logger.Warn("telegram screen retrieval failed", "group_id", groupID, "error", err)
 			response = actionError(group.Language)
@@ -205,7 +221,15 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 	})
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
 		runtime.logger.Warn("telegram screen update failed", "group_id", groupID)
-		response = actionError(group.Language)
+		if updated {
+			language := group.Language
+			if len(parts) == 3 && parts[1] == "language" {
+				language = Language(parts[2])
+			}
+			response = message(language, msgSettingsSavedRefreshFailed)
+		} else {
+			response = actionError(group.Language)
+		}
 	}
 }
 
@@ -215,7 +239,7 @@ var (
 )
 
 func actionError(language Language) string {
-	return label(language, "Unable to complete this action. Please try again.", "요청을 처리할 수 없습니다. 다시 시도해 주세요.")
+	return message(language, msgActionFailed)
 }
 
 func (runtime *Runtime) sendRequested(
@@ -295,7 +319,7 @@ func (runtime *Runtime) sendGuidance(ctx context.Context, chatID int64) error {
 	err := retryRateLimit(ctx, func() error {
 		_, err := runtime.messenger.SendMessage(ctx, &bot.SendMessageParams{
 			ChatID: chatID,
-			Text:   "Add SyncUp to a Telegram group and use /menu there to view sessions.",
+			Text:   message(LanguageEnglish, msgPrivateGuidance),
 		})
 		return err
 	})
@@ -318,4 +342,46 @@ func (runtime *Runtime) answerCallback(ctx context.Context, callbackID, message 
 	}
 
 	return nil
+}
+
+func (runtime *Runtime) handleSettings(
+	ctx context.Context,
+	group ChatGroup,
+	parts []string,
+) (screen, bool, error) {
+	setting := parts[1]
+	if setting != "language" && setting != "notifications" {
+		return screen{}, false, errInvalidCallback
+	}
+
+	if len(parts) == 2 {
+		return renderSettings(group, setting), false, nil
+	}
+
+	switch setting {
+	case "language":
+		language := Language(parts[2])
+		if !language.IsSupported() {
+			return screen{}, false, errInvalidCallback
+		}
+
+		if err := runtime.chats.SetLanguage(ctx, group.GroupID, language); err != nil {
+			return screen{}, false, err
+		}
+
+		group.Language = language
+	case "notifications":
+		mode := NotificationMode(parts[2])
+		if mode != NotificationDefault && mode != NotificationSilent && mode != NotificationOff {
+			return screen{}, false, errInvalidCallback
+		}
+
+		if err := runtime.chats.SetNotificationMode(ctx, group.GroupID, mode); err != nil {
+			return screen{}, false, err
+		}
+
+		group.NotificationMode = mode
+	}
+
+	return renderSettings(group, setting), true, nil
 }

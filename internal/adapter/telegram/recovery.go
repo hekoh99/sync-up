@@ -235,22 +235,20 @@ func (runtime *Runtime) notifyDeparture(ctx context.Context, group ChatGroup) {
 	if group.NotificationMode == NotificationOff {
 		return
 	}
-	message := "A departing member's availability was removed."
-	if group.Language == LanguageKorean {
-		message = "그룹을 떠난 멤버의 가능 시간이 삭제되었습니다."
-	}
-	if err := runtime.sendGroupMessage(ctx, group.CurrentChatID, message, true); err != nil {
+	text := message(group.Language, msgDepartureNotice)
+	if err := runtime.sendGroupMessage(ctx, group.CurrentChatID, text, true); err != nil {
 		runtime.logger.Warn("telegram departure notification failed", "group_id", group.GroupID)
 	}
 }
 
 func (runtime *Runtime) sendWelcome(ctx context.Context, group ChatGroup) {
-	message := "Thanks for adding SyncUp. Grant the bot administrator access, then use /menu to view sessions."
-	if group.Language == LanguageKorean {
-		message = "SyncUp을 추가해 주셔서 감사합니다. 봇에 관리자 권한을 부여한 다음 /menu로 세션을 확인하세요."
+	if group.NotificationMode == NotificationOff {
+		return
 	}
+
+	text := message(group.Language, msgGroupWelcome)
 	silent := group.NotificationMode == NotificationSilent
-	if err := runtime.sendGroupMessage(ctx, group.CurrentChatID, message, silent); err != nil {
+	if err := runtime.sendGroupMessage(ctx, group.CurrentChatID, text, silent); err != nil {
 		runtime.logger.Warn("telegram welcome delivery failed", "group_id", group.GroupID)
 	}
 }

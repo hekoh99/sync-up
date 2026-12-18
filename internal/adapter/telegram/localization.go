@@ -1,0 +1,169 @@
+package telegram
+
+import (
+	"fmt"
+	"log/slog"
+)
+
+type messageKey string
+
+const (
+	msgSettingsSavedRefreshFailed messageKey = "settings_saved_refresh_failed"
+	msgMenuSession                messageKey = "menu_session"
+	msgSessionSummary             messageKey = "session_summary"
+	msgGroupNotReady              messageKey = "group_not_ready"
+	msgBotAdminRequired           messageKey = "bot_admin_required"
+	msgIdentityUnavailable        messageKey = "identity_unavailable"
+	msgMembershipRequired         messageKey = "membership_required"
+	msgAdminRequired              messageKey = "admin_required"
+	msgAccessUnavailable          messageKey = "access_unavailable"
+	msgNoActiveInput              messageKey = "no_active_input"
+	msgInputCancelled             messageKey = "input_cancelled"
+	msgWelcome                    messageKey = "welcome"
+	msgActionUnavailable          messageKey = "action_unavailable"
+	msgSessionUnavailable         messageKey = "session_unavailable"
+	msgActionFailed               messageKey = "action_failed"
+	msgMenuTitle                  messageKey = "menu_title"
+	msgNoOpenSession              messageKey = "no_open_session"
+	msgCurrentSession             messageKey = "current_session"
+	msgViewSessions               messageKey = "view_sessions"
+	msgStatusOpen                 messageKey = "status_open"
+	msgStatusConfirmed            messageKey = "status_confirmed"
+	msgSessionsTitle              messageKey = "sessions_title"
+	msgNoSessions                 messageKey = "no_sessions"
+	msgPrevious                   messageKey = "previous"
+	msgNext                       messageKey = "next"
+	msgMainMenu                   messageKey = "main_menu"
+	msgConfirmedTime              messageKey = "confirmed_time"
+	msgBackToSessions             messageKey = "back_to_sessions"
+	msgDepartureNotice            messageKey = "departure_notice"
+	msgGroupWelcome               messageKey = "group_welcome"
+	msgPrivateGuidance            messageKey = "private_guidance"
+	msgLanguageTitle              messageKey = "language_title"
+	msgNotificationsTitle         messageKey = "notifications_title"
+	msgCurrentSetting             messageKey = "current_setting"
+	msgLanguageButton             messageKey = "language_button"
+	msgNotificationsButton        messageKey = "notifications_button"
+	msgNotificationDefault        messageKey = "notification_default"
+	msgNotificationSilent         messageKey = "notification_silent"
+	msgNotificationOff            messageKey = "notification_off"
+	msgSettingsSaved              messageKey = "settings_saved"
+)
+
+// messageResources keeps translations independent from interaction logic.
+var messageResources = map[Language]map[messageKey]string{
+	LanguageEnglish: {
+		msgSettingsSavedRefreshFailed: "Settings updated, but this screen could not be refreshed.",
+		msgMenuSession:                "\n%s\nSubmissions: %d",
+		msgSessionSummary:             "%s\nStatus: %s\nSubmissions: %d",
+		msgGroupNotReady:              "This group is not ready yet. Please try again later.",
+		msgBotAdminRequired:           "A group administrator must grant the bot administrator access.",
+		msgIdentityUnavailable:        "Your Telegram user identity could not be verified.",
+		msgMembershipRequired:         "You must be a current group member to use this action.",
+		msgAdminRequired:              "Only group administrators can change this setting.",
+		msgAccessUnavailable:          "Unable to verify access. Please try again.",
+		msgNoActiveInput:              "You have no active input.",
+		msgInputCancelled:             "Your input was cancelled.",
+		msgWelcome:                    "Welcome to SyncUp!\n\n",
+		msgActionUnavailable:          "This action is unavailable.",
+		msgSessionUnavailable:         "This session is unavailable.",
+		msgActionFailed:               "Unable to complete this action. Please try again.",
+		msgMenuTitle:                  "SyncUp — Main menu",
+		msgNoOpenSession:              "\nNo open session.",
+		msgCurrentSession:             "Current session",
+		msgViewSessions:               "View sessions",
+		msgStatusOpen:                 "Open",
+		msgStatusConfirmed:            "Confirmed",
+		msgSessionsTitle:              "Sessions",
+		msgNoSessions:                 "\nNo sessions yet.",
+		msgPrevious:                   "Previous",
+		msgNext:                       "Next",
+		msgMainMenu:                   "Main menu",
+		msgConfirmedTime:              "Confirmed time",
+		msgBackToSessions:             "Back to sessions",
+		msgDepartureNotice:            "A departing member's availability was removed.",
+		msgGroupWelcome:               "Thanks for adding SyncUp. Grant the bot administrator access, then use /menu to view sessions.",
+		msgPrivateGuidance:            "Add SyncUp to a Telegram group and use /menu there to view sessions.",
+		msgLanguageTitle:              "Group language",
+		msgNotificationsTitle:         "Group notifications",
+		msgCurrentSetting:             "Current: %s",
+		msgLanguageButton:             "Language",
+		msgNotificationsButton:        "Notifications",
+		msgNotificationDefault:        "Default",
+		msgNotificationSilent:         "Silent",
+		msgNotificationOff:            "Off",
+		msgSettingsSaved:              "Settings updated.",
+	},
+	LanguageKorean: {
+		msgSettingsSavedRefreshFailed: "설정은 변경되었지만 화면을 새로 고칠 수 없습니다.",
+		msgMenuSession:                "\n%s\n제출: %d",
+		msgSessionSummary:             "%s\n상태: %s\n제출: %d",
+		msgGroupNotReady:              "그룹을 준비 중입니다. 잠시 후 다시 시도해 주세요.",
+		msgBotAdminRequired:           "그룹 관리자가 봇에 관리자 권한을 부여해야 합니다.",
+		msgIdentityUnavailable:        "텔레그램 사용자 신원을 확인할 수 없습니다.",
+		msgMembershipRequired:         "현재 그룹 멤버만 사용할 수 있습니다.",
+		msgAdminRequired:              "그룹 관리자만 설정을 변경할 수 있습니다.",
+		msgAccessUnavailable:          "접근 권한을 확인할 수 없습니다. 다시 시도해 주세요.",
+		msgNoActiveInput:              "진행 중인 입력이 없습니다.",
+		msgInputCancelled:             "입력을 취소했습니다.",
+		msgWelcome:                    "SyncUp에 오신 것을 환영합니다!\n\n",
+		msgActionUnavailable:          "이 동작을 사용할 수 없습니다.",
+		msgSessionUnavailable:         "이 세션을 사용할 수 없습니다.",
+		msgActionFailed:               "요청을 처리할 수 없습니다. 다시 시도해 주세요.",
+		msgMenuTitle:                  "SyncUp — 메인 메뉴",
+		msgNoOpenSession:              "\n열린 세션이 없습니다.",
+		msgCurrentSession:             "현재 세션",
+		msgViewSessions:               "세션 목록",
+		msgStatusOpen:                 "열림",
+		msgStatusConfirmed:            "확정",
+		msgSessionsTitle:              "세션 목록",
+		msgNoSessions:                 "\n세션이 없습니다.",
+		msgPrevious:                   "이전",
+		msgNext:                       "다음",
+		msgMainMenu:                   "메인 메뉴",
+		msgConfirmedTime:              "확정 시간",
+		msgBackToSessions:             "세션 목록으로",
+		msgDepartureNotice:            "그룹을 떠난 멤버의 가능 시간이 삭제되었습니다.",
+		msgGroupWelcome:               "SyncUp을 추가해 주셔서 감사합니다. 봇에 관리자 권한을 부여한 다음 /menu로 세션을 확인하세요.",
+		msgPrivateGuidance:            "SyncUp을 텔레그램 그룹에 추가한 다음 그룹에서 /menu로 세션을 확인하세요.",
+		msgLanguageTitle:              "그룹 언어",
+		msgNotificationsTitle:         "그룹 알림",
+		msgCurrentSetting:             "현재 설정: %s",
+		msgLanguageButton:             "언어",
+		msgNotificationsButton:        "알림",
+		msgNotificationDefault:        "기본",
+		msgNotificationSilent:         "무음",
+		msgNotificationOff:            "끄기",
+		msgSettingsSaved:              "설정이 변경되었습니다.",
+	},
+}
+
+func message(language Language, key messageKey, values ...any) string {
+	translations, exists := messageResources[language]
+	if !exists {
+		if language.IsSupported() {
+			slog.Error("missing language resources", "language", language)
+		}
+
+		translations = messageResources[LanguageEnglish]
+	}
+
+	text, exists := translations[key]
+	if !exists {
+		if language.IsSupported() && language != LanguageEnglish {
+			slog.Error("missing translation", "language", language, "key", key)
+		}
+
+		text, exists = messageResources[LanguageEnglish][key]
+		if !exists {
+			slog.Error("missing default translation", "key", key)
+			return fmt.Sprintf("[missing translation: %s]", key)
+		}
+	}
+
+	if len(values) == 0 {
+		return text
+	}
+
+	return fmt.Sprintf(text, values...)
+}

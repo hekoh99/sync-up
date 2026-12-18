@@ -132,7 +132,7 @@ func (repository *ChatRepository) MigrateChat(
 }
 
 func (repository *ChatRepository) SetLanguage(ctx context.Context, groupID string, language telegram.Language) error {
-	if groupID == "" || (language != telegram.LanguageEnglish && language != telegram.LanguageKorean) {
+	if groupID == "" || !language.IsSupported() {
 		return telegram.ErrInvalidChatSettings
 	}
 

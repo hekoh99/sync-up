@@ -454,7 +454,7 @@ All group Sessions persisted in SQLite can be accessed through Session listing a
 
 ### Task 11. Group Language and Notification Settings
 
-**Status:** Pending.  
+**Status:** Implemented; verification in actual Telegram groups remains pending.
 **Original task(s):** 12, 13 (plus relevant portions of 06)
 
 
@@ -858,7 +858,7 @@ All essential functionality works together in the actual Telegram environment us
 ### Phase 3. First Usable Screens and Session Management
 
 - [x] Task 10. Main Menu, Public Callbacks, Session Listing and Details
-- [ ] Task 11. Group Language and Notification Settings
+- [x] Task 11. Group Language and Notification Settings
 - [ ] Task 12. Session Creation
 - [ ] Task 13. Session Title Modification
 - [ ] Task 14. Session Deletion

@@ -18,14 +18,6 @@ type screen struct {
 	keyboard [][]models.InlineKeyboardButton
 }
 
-func label(language Language, english, korean string) string {
-	if language == LanguageKorean {
-		return korean
-	}
-
-	return english
-}
-
 func button(text, data string) models.InlineKeyboardButton {
 	if len([]rune(text)) > 100 {
 		text = string([]rune(text)[:99]) + "…"
@@ -82,22 +74,27 @@ func validKeyboard(keyboard [][]models.InlineKeyboardButton) bool {
 
 func renderMainMenu(group ChatGroup, open *scheduling.SessionDetailsDTO) screen {
 	view := screen{
-		text: label(group.Language, "SyncUp — Main menu", "SyncUp — 메인 메뉴"),
+		text: message(group.Language, msgMenuTitle),
 	}
 
 	if open == nil {
-		view.text += label(group.Language, "\nNo open session.", "\n열린 세션이 없습니다.")
+		view.text += message(group.Language, msgNoOpenSession)
 	} else {
-		view.text += fmt.Sprintf("\n%s\n%s: %d", open.Title,
-			label(group.Language, "Submissions", "제출"), len(open.Submissions))
+		view.text += message(group.Language, msgMenuSession, open.Title, len(open.Submissions))
 		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
-			button(label(group.Language, "Current session", "현재 세션"), detailCallback(open.SessionID, -1, -1)),
+			button(message(group.Language, msgCurrentSession), detailCallback(open.SessionID, -1, -1)),
 		})
 	}
 
 	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
-		button(label(group.Language, "View sessions", "세션 목록"), "list:0"),
+		button(message(group.Language, msgViewSessions), "list:0"),
 	})
+
+	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+		button(message(group.Language, msgLanguageButton), "settings:language"),
+		button(message(group.Language, msgNotificationsButton), "settings:notifications"),
+	})
+
 	return view
 }
 
@@ -113,7 +110,7 @@ func renderSessionList(group ChatGroup, sessions scheduling.GroupSessionsDTO, pa
 		entries = append(entries, entry{
 			id:     sessions.Open.SessionID,
 			title:  sessions.Open.Title,
-			status: label(group.Language, "Open", "열림"),
+			status: message(group.Language, msgStatusOpen),
 		})
 	}
 
@@ -121,7 +118,7 @@ func renderSessionList(group ChatGroup, sessions scheduling.GroupSessionsDTO, pa
 		entries = append(entries, entry{
 			id:     confirmed.SessionID,
 			title:  confirmed.Title,
-			status: label(group.Language, "Confirmed", "확정"),
+			status: message(group.Language, msgStatusConfirmed),
 		})
 	}
 
@@ -135,11 +132,11 @@ func renderSessionList(group ChatGroup, sessions scheduling.GroupSessionsDTO, pa
 	}
 
 	view := screen{
-		text: label(group.Language, "Sessions", "세션 목록"),
+		text: message(group.Language, msgSessionsTitle),
 	}
 
 	if len(entries) == 0 {
-		view.text += label(group.Language, "\nNo sessions yet.", "\n세션이 없습니다.")
+		view.text += message(group.Language, msgNoSessions)
 	}
 
 	start := page * sessionsPerPage
@@ -157,11 +154,11 @@ func renderSessionList(group ChatGroup, sessions scheduling.GroupSessionsDTO, pa
 
 	var navigation []models.InlineKeyboardButton
 	if page > 0 {
-		navigation = append(navigation, button(label(group.Language, "Previous", "이전"), fmt.Sprintf("list:%d", page-1)))
+		navigation = append(navigation, button(message(group.Language, msgPrevious), fmt.Sprintf("list:%d", page-1)))
 	}
 
 	if page < lastPage {
-		navigation = append(navigation, button(label(group.Language, "Next", "다음"), fmt.Sprintf("list:%d", page+1)))
+		navigation = append(navigation, button(message(group.Language, msgNext), fmt.Sprintf("list:%d", page+1)))
 	}
 
 	if len(navigation) > 0 {
@@ -169,7 +166,7 @@ func renderSessionList(group ChatGroup, sessions scheduling.GroupSessionsDTO, pa
 	}
 
 	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
-		button(label(group.Language, "Main menu", "메인 메뉴"), "menu"),
+		button(message(group.Language, msgMainMenu), "menu"),
 	})
 
 	return view
@@ -181,19 +178,17 @@ func renderSessionDetail(
 	page int,
 	detailPage int,
 ) screen {
-	status := label(group.Language, "Open", "열림")
+	status := message(group.Language, msgStatusOpen)
 	if details.Status == string(scheduling.SessionConfirmed) {
-		status = label(group.Language, "Confirmed", "확정")
+		status = message(group.Language, msgStatusConfirmed)
 	}
 
 	view := screen{
-		text: fmt.Sprintf("%s\n%s: %s\n%s: %d", details.Title,
-			label(group.Language, "Status", "상태"), status,
-			label(group.Language, "Submissions", "제출"), len(details.Submissions)),
+		text: message(group.Language, msgSessionSummary, details.Title, status, len(details.Submissions)),
 	}
 
 	if details.ConfirmedTime != nil {
-		view.text += "\n" + label(group.Language, "Confirmed time", "확정 시간") + ":"
+		view.text += "\n" + message(group.Language, msgConfirmedTime) + ":"
 
 		zones := make(map[string]bool)
 
@@ -256,12 +251,12 @@ func renderSessionDetail(
 
 	if detailPage > 0 {
 		data := detailCallback(details.SessionID, page, detailPage-1)
-		navigation = append(navigation, button(label(group.Language, "Previous", "이전"), data))
+		navigation = append(navigation, button(message(group.Language, msgPrevious), data))
 	}
 
 	if detailPage+1 < len(pages) {
 		data := detailCallback(details.SessionID, page, detailPage+1)
-		navigation = append(navigation, button(label(group.Language, "Next", "다음"), data))
+		navigation = append(navigation, button(message(group.Language, msgNext), data))
 	}
 
 	if len(navigation) > 0 {
@@ -270,12 +265,57 @@ func renderSessionDetail(
 
 	if page >= 0 {
 		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
-			button(label(group.Language, "Back to sessions", "세션 목록으로"), fmt.Sprintf("list:%d", page)),
+			button(message(group.Language, msgBackToSessions), fmt.Sprintf("list:%d", page)),
 		})
 	}
 
 	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
-		button(label(group.Language, "Main menu", "메인 메뉴"), "menu"),
+		button(message(group.Language, msgMainMenu), "menu"),
+	})
+
+	return view
+}
+
+func renderSettings(group ChatGroup, setting string) screen {
+	view := screen{}
+
+	if setting == "language" {
+		current := supportedLanguages[0].nativeName
+		var choices []models.InlineKeyboardButton
+
+		for _, language := range supportedLanguages {
+			if language.language == group.Language {
+				current = language.nativeName
+			}
+
+			choices = append(choices, button(language.nativeName, "settings:language:"+string(language.language)))
+		}
+
+		view.text = message(group.Language, msgLanguageTitle) + "\n" +
+			message(group.Language, msgCurrentSetting, current)
+		view.keyboard = [][]models.InlineKeyboardButton{choices}
+	} else {
+		current := message(group.Language, msgNotificationDefault)
+		switch group.NotificationMode {
+		case NotificationSilent:
+			current = message(group.Language, msgNotificationSilent)
+		case NotificationOff:
+			current = message(group.Language, msgNotificationOff)
+		}
+
+		view.text = message(group.Language, msgNotificationsTitle) + "\n" +
+			message(group.Language, msgCurrentSetting, current)
+		view.keyboard = [][]models.InlineKeyboardButton{
+			{
+				button(message(group.Language, msgNotificationDefault), "settings:notifications:default"),
+				button(message(group.Language, msgNotificationSilent), "settings:notifications:silent"),
+				button(message(group.Language, msgNotificationOff), "settings:notifications:off"),
+			},
+		}
+	}
+
+	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+		button(message(group.Language, msgMainMenu), "menu"),
 	})
 
 	return view

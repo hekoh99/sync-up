@@ -12,6 +12,31 @@ const (
 	LanguageKorean  Language = "ko"
 )
 
+var supportedLanguages = []struct {
+	language   Language
+	nativeName string
+}{
+	{
+		language:   LanguageEnglish,
+		nativeName: "English",
+	},
+	{
+		language:   LanguageKorean,
+		nativeName: "한국어",
+	},
+}
+
+// IsSupported reports whether the adapter supports this group language.
+func (language Language) IsSupported() bool {
+	for _, supported := range supportedLanguages {
+		if supported.language == language {
+			return true
+		}
+	}
+
+	return false
+}
+
 type NotificationMode string
 
 const (

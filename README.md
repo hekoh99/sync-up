@@ -16,9 +16,9 @@ Open Session per Group and persists aggregate changes atomically.
 
 Messaging integration is in progress: **Telegram first, followed by KakaoTalk**.
 The Telegram development runtime receives updates through long polling and
-checks user identity and membership for group callbacks. Scheduling interactions
-remain unavailable until membership recovery is implemented. The KakaoTalk
-adapter remains a scaffold.
+checks user identity, membership, and group readiness for scheduling requests.
+Members can browse Sessions, and group administrators can configure language and
+notifications. The KakaoTalk adapter remains a scaffold.
 
 ## Documentation
 
@@ -66,7 +66,8 @@ make run
 Stop the process with Ctrl-C or SIGTERM to drain accepted updates. This runtime
 is for development only. In a group, `/start` and `/menu` display the menu
 and allow members to browse existing Sessions; `/cancel` clears their active
-input. Session creation and editing are planned in later tasks.
+input. Administrators can use `/language` and `/notifications` to change group
+settings. Session creation and editing are planned in later tasks.
 It does reconcile existing Open Session submissions against current Telegram
 membership at startup and after administrator access is restored. Observed
 member departures can also remove Open Session submissions. Real Telegram
