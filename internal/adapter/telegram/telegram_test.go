@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1202,11 +1201,19 @@ func TestRuntimeRunWithTelegramHTTP(t *testing.T) {
 		1:  testMember(models.ChatMemberTypeAdministrator, false),
 		10: testMember(models.ChatMemberTypeMember, false),
 	}}
+	service, err := scheduling.NewService(&recoveryTestRepository{}, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	runtime := &Runtime{
-		chats:     chats,
-		messenger: messenger,
-		poller:    &updatePoller{client: server.Client(), endpoint: server.URL + "/getUpdates"},
-		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		chats:      chats,
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		getMe:      testBotIdentity,
+		poller:     &updatePoller{client: server.Client(), endpoint: server.URL + "/getUpdates"},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		authorizer: &authorizer{
 			chats:   chats,
 			members: lookup,
@@ -1219,7 +1226,7 @@ func TestRuntimeRunWithTelegramHTTP(t *testing.T) {
 	go func() { result <- runtime.Run(ctx) }()
 
 	received := make(map[string]bool)
-	for index := 0; index < 2; index++ {
+	for index := 0; index < 3; index++ {
 		select {
 		case response := <-responses:
 			received[response] = true
@@ -1227,7 +1234,7 @@ func TestRuntimeRunWithTelegramHTTP(t *testing.T) {
 			t.Fatal("development runtime did not send expected responses")
 		}
 	}
-	if !received["callback"] || !received["message:42"] {
+	if !received["callback"] || !received["message:42"] || !received["message:-10"] {
 		t.Fatalf("unexpected runtime responses: %v", received)
 	}
 
@@ -1246,7 +1253,7 @@ func TestRuntimeRunWithTelegramHTTP(t *testing.T) {
 		t.Fatalf("group scheduling response was exposed prematurely: %s", response)
 	default:
 	}
-	if len(lookup.calls) != 2 || lookup.calls[0].UserID != 1 || lookup.calls[1].UserID != 10 {
+	if len(lookup.calls) != 3 || lookup.calls[0].UserID != 1 || lookup.calls[1].UserID != 10 {
 		t.Fatalf("callback did not verify the bot and sender: %+v", lookup.calls)
 	}
 }
@@ -1510,19 +1517,6 @@ func TestAuthorizationUsesCallbackSender(t *testing.T) {
 	}
 }
 
-func TestSessionErrorMessageHidesInaccessibleAndMissingSessions(t *testing.T) {
-	for _, kind := range []scheduling.ErrorKind{scheduling.NotFound, scheduling.Forbidden} {
-		err := fmt.Errorf("session lookup: %w", &scheduling.Error{Kind: kind})
-		if message := sessionErrorMessage(err); message != "This session is unavailable." {
-			t.Fatalf("session error %s = %q", kind, message)
-		}
-	}
-
-	if message := sessionErrorMessage(errors.New("private internal error")); message != "Unable to complete this action. Please try again." {
-		t.Fatalf("unexpected error message = %q", message)
-	}
-}
-
 func TestAuthorizationUsesTelegramMemberAPI(t *testing.T) {
 	type memberRequest struct {
 		chatID string
@@ -1611,6 +1605,7 @@ func TestRuntimeAcknowledgesUnauthorizedGroupCallback(t *testing.T) {
 	runtime := &Runtime{
 		messenger:  messenger,
 		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		chats:      chats,
 		authorizer: &authorizer{chats: chats, members: lookup, botID: 1},
 	}
 	update := &models.Update{CallbackQuery: &models.CallbackQuery{
@@ -1680,6 +1675,7 @@ func (repository *recoveryTestRepository) Update(ctx context.Context, id string,
 type recoveryTestMessenger struct {
 	messages  []*bot.SendMessageParams
 	callbacks []*bot.AnswerCallbackQueryParams
+	edits     []*bot.EditMessageTextParams
 }
 
 func (messenger *recoveryTestMessenger) SendMessage(_ context.Context, params *bot.SendMessageParams) (*models.Message, error) {
@@ -1693,6 +1689,14 @@ func (messenger *recoveryTestMessenger) AnswerCallbackQuery(
 ) (bool, error) {
 	messenger.callbacks = append(messenger.callbacks, params)
 	return true, nil
+}
+
+func (messenger *recoveryTestMessenger) EditMessageText(
+	_ context.Context,
+	params *bot.EditMessageTextParams,
+) (*models.Message, error) {
+	messenger.edits = append(messenger.edits, params)
+	return &models.Message{}, nil
 }
 
 func TestRecoveryAndMembershipDepartures(t *testing.T) {
@@ -2089,6 +2093,10 @@ func TestRuntimeReceivesWhileStartupRecoveryDiscoveryIsBlocked(t *testing.T) {
 		poller:     poller,
 		scheduling: service,
 		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		authorizer: &authorizer{
+			botID: 1,
+		},
+		getMe: testBotIdentity,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -2184,7 +2192,7 @@ func TestAuthorizedRequestRecoversBlockedGroup(t *testing.T) {
 	if _, exists := session.FindSubmissionByUserID("telegram:21"); exists {
 		t.Fatal("group became ready without reconciling its submitters")
 	}
-	if len(messenger.callbacks) != 2 || messenger.callbacks[1].Text != "This action is not available yet." {
+	if len(messenger.callbacks) != 2 || messenger.callbacks[1].Text != "This action is unavailable." {
 		t.Fatalf("callback responses = %+v", messenger.callbacks)
 	}
 }
@@ -2250,5 +2258,336 @@ func TestUncertainBotInterruptionReconcilesReadyGroup(t *testing.T) {
 	}
 	if len(messenger.messages) != 0 {
 		t.Fatal("uncertain bot event produced a welcome or disabled notification")
+	}
+}
+
+type screenTestRepository struct {
+	*recoveryTestRepository
+	sessions   []*scheduling.Session
+	groupReads int
+}
+
+func (repository *screenTestRepository) FindByGroup(_ context.Context, groupID string) ([]*scheduling.Session, error) {
+	repository.groupReads++
+
+	var sessions []*scheduling.Session
+	for _, session := range repository.sessions {
+		if session.GroupID() == groupID {
+			sessions = append(sessions, session)
+		}
+	}
+	return sessions, nil
+}
+
+func (repository *screenTestRepository) FindOpenByGroup(_ context.Context, groupID string) (*scheduling.Session, error) {
+	for _, session := range repository.sessions {
+		if session.GroupID() == groupID && session.Status() == scheduling.SessionOpen {
+			return session, nil
+		}
+	}
+	return nil, nil
+}
+
+func (repository *screenTestRepository) Get(_ context.Context, id string) (*scheduling.Session, error) {
+	for _, session := range repository.sessions {
+		if session.ID() == id {
+			return session, nil
+		}
+	}
+	return nil, &scheduling.Error{Kind: scheduling.NotFound}
+}
+
+func testBotIdentity(context.Context) (*models.BotFullInfo, error) {
+	return &models.BotFullInfo{
+		ID:       1,
+		Username: "SyncUpBot",
+	}, nil
+}
+
+func TestSessionScreensNavigationAndAuthorization(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2030, time.January, 10, 12, 0, 0, 0, time.UTC)
+	groupID := "telegram:-10"
+	open, err := scheduling.NewSession("COMPACTSESSIONID", groupID, "Planning", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository := &screenTestRepository{recoveryTestRepository: &recoveryTestRepository{}}
+	repository.sessions = append(repository.sessions, open)
+	foreign, err := scheduling.NewSession("another-group-session", "telegram:-20", "Private", "telegram:30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository.sessions = append(repository.sessions, foreign)
+	for index, title := range []string{"Past", "Upcoming", "Ongoing"} {
+		session, err := scheduling.NewSession(title, groupID, title, "telegram:20")
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := []time.Time{now.Add(-2 * time.Hour), now.Add(time.Hour), now.Add(-time.Hour)}[index]
+		rangeValue, err := scheduling.NewTimeRange(start, start.Add(2*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		availability, err := scheduling.NewAvailability([]scheduling.TimeRange{rangeValue})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, user := range []string{"telegram:20", "telegram:21"} {
+			if err := session.SubmitAvailability(user, "Asia/Seoul", availability); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := session.Confirm(rangeValue, start.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		repository.sessions = append(repository.sessions, session)
+	}
+	service, err := scheduling.NewService(repository, func() time.Time { return now }, func() string { return "new" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	chats := &testRuntimeChats{groups: map[int64]ChatGroup{
+		-10: {GroupID: groupID, CurrentChatID: -10, Language: LanguageKorean, NotificationMode: NotificationOff},
+	}}
+	lookup := &testMemberLookup{members: map[int64]*models.ChatMember{
+		1:  testMember(models.ChatMemberTypeAdministrator, false),
+		20: testMember(models.ChatMemberTypeMember, false),
+	}}
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats:      chats,
+		authorizer: &authorizer{chats: chats, members: lookup, botID: 1},
+		inputs:     NewInputStateManager(), scheduling: service, messenger: messenger,
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+	runtime.recovery.setStatus(groupID, recoveryReady)
+	inputKey := InputKey{GroupID: groupID, UserID: "telegram:20"}
+	otherKey := InputKey{GroupID: groupID, UserID: "telegram:21"}
+	if _, err := runtime.inputs.Start(inputKey, InputState{Operation: "edit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.inputs.Start(otherKey, InputState{Operation: "edit"}); err != nil {
+		t.Fatal(err)
+	}
+	update := testGroupMessage(-10, 20)
+	update.Message.Text = "/menu"
+	runtime.handleUpdate(ctx, groupID, update)
+	if len(messenger.messages) != 1 || !strings.Contains(messenger.messages[0].Text, "Planning") {
+		t.Fatalf("menu response = %+v", messenger.messages)
+	}
+	if messenger.messages[0].DisableNotification {
+		t.Fatal("notification off suppressed or silenced explicit response")
+	}
+	if _, err := runtime.inputs.Get(inputKey); err != nil {
+		t.Fatal("menu cancelled active input")
+	}
+	update.Message.Text = "/cancel"
+	runtime.handleUpdate(ctx, groupID, update)
+	if _, err := runtime.inputs.Get(inputKey); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("cancel did not clear the requester's input")
+	}
+	if _, err := runtime.inputs.Get(otherKey); err != nil {
+		t.Fatal("cancel cleared another user's input")
+	}
+	markup := messenger.messages[0].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if data := markup.InlineKeyboard[0][0].CallbackData; len(data) > 64 {
+		t.Fatalf("callback exceeds limit: %q", data)
+	}
+
+	callback := &models.Update{ID: 2, CallbackQuery: &models.CallbackQuery{
+		ID: "list", From: models.User{ID: 20}, Data: "list:0",
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: 7, Chat: models.Chat{ID: -10, Type: models.ChatTypeGroup}}},
+	}}
+	runtime.handleUpdate(ctx, groupID, callback)
+	if len(messenger.edits) != 1 || len(messenger.callbacks) != 1 {
+		t.Fatal("list callback was not edited and acknowledged")
+	}
+	listText := messenger.edits[0].Text
+	if !(strings.Index(listText, "Planning") < strings.Index(listText, "Ongoing") &&
+		strings.Index(listText, "Ongoing") < strings.Index(listText, "Upcoming")) || strings.Contains(listText, "Past") {
+		t.Fatalf("first page ordering = %q", listText)
+	}
+	callback.ID++
+	callback.CallbackQuery.Data = "list:1"
+	runtime.handleUpdate(ctx, groupID, callback)
+	if !strings.Contains(messenger.edits[1].Text, "Past") {
+		t.Fatalf("second page = %q", messenger.edits[1].Text)
+	}
+	callback.ID++
+	callback.CallbackQuery.Data = detailCallback("Ongoing", 0, -1)
+	readsBeforeDetail := repository.groupReads
+	runtime.handleUpdate(ctx, groupID, callback)
+	if repository.groupReads != readsBeforeDetail {
+		t.Fatal("direct session callback scanned the group's sessions")
+	}
+	detail := messenger.edits[2].Text
+	if !strings.Contains(detail, "Ongoing") || !strings.Contains(detail, "Asia/Seoul") ||
+		!strings.Contains(detail, "2030-01-10") {
+		t.Fatalf("confirmed detail = %q", detail)
+	}
+	callback.ID++
+	callback.CallbackQuery.Data = detailCallback(open.ID(), 0, -1)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if !strings.Contains(messenger.edits[3].Text, "Planning") {
+		t.Fatal("session ID could not be opened")
+	}
+	callback.ID++
+	callback.CallbackQuery.Data = detailCallback("missing", 0, -1)
+	runtime.handleUpdate(ctx, groupID, callback)
+	missingResponse := messenger.callbacks[len(messenger.callbacks)-1].Text
+	callback.ID++
+	callback.CallbackQuery.Data = detailCallback("another-group-session", 0, -1)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if missingResponse == "" || messenger.callbacks[len(messenger.callbacks)-1].Text != missingResponse {
+		t.Fatal("inaccessible and missing sessions produced different responses")
+	}
+	callback.ID++
+	callback.CallbackQuery.Data = strings.Repeat("x", 65)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if len(messenger.edits) != 4 || messenger.callbacks[len(messenger.callbacks)-1].Text == "" {
+		t.Fatal("oversized callback was not rejected and acknowledged")
+	}
+
+	lookup.members[1] = testMember(models.ChatMemberTypeMember, false)
+	callback.ID++
+	callback.CallbackQuery.Data = "menu"
+	runtime.handleUpdate(ctx, groupID, callback)
+	if runtime.recovery.status(groupID) != recoveryBlocked {
+		t.Fatal("authorization failure did not close readiness")
+	}
+	if len(messenger.edits) != 4 {
+		t.Fatal("unauthorized callback edited the screen")
+	}
+	if len(messenger.callbacks) != 8 {
+		t.Fatal("unauthorized callback was not acknowledged")
+	}
+	update.Message.Text = "/menu"
+	runtime.handleUpdate(ctx, groupID, update)
+	if runtime.recovery.status(groupID) != recoveryBlocked {
+		t.Fatal("unauthorized command did not keep readiness closed")
+	}
+}
+
+func TestCommandAddressingAndSessionCallbacks(t *testing.T) {
+	runtime := &Runtime{
+		usernames: []string{"SyncUpBot", "SyncUpAlias"},
+	}
+
+	cases := []struct {
+		text string
+		want string
+	}{
+		{text: "/menu", want: "menu"},
+		{text: "/menu@syncupbot", want: "menu"},
+		{text: "/start@SYNCUPALIAS", want: "start"},
+		{text: "/cancel@AnotherBot", want: ""},
+		{text: "/menu@SyncUpBot@AnotherBot", want: ""},
+	}
+
+	for _, testCase := range cases {
+		if got := runtime.messageCommand(testCase.text); got != testCase.want {
+			t.Errorf("command %q = %q, want %q", testCase.text, got, testCase.want)
+		}
+	}
+
+	if data := detailCallback("COMPACTSESSIONID", 0, -1); data != "detail:COMPACTSESSIONID:0" {
+		t.Fatalf("compact session callback = %q", data)
+	}
+
+	longID := strings.Repeat("long-id", 40)
+	if data := detailCallback(longID, 0, -1); data != "" {
+		t.Fatalf("oversized session callback = %q", data)
+	}
+
+	maximumID := strings.Repeat("a", 55)
+	if data := detailCallback(maximumID, 0, -1); len(data) != 64 {
+		t.Fatalf("maximum-length callback = %q", data)
+	}
+
+	for _, invalidID := range []string{"", "invalid:id", maximumID + "a"} {
+		if data := detailCallback(invalidID, 0, -1); data != "" {
+			t.Fatalf("invalid session ID %q produced callback %q", invalidID, data)
+		}
+	}
+
+	invalidSession := &scheduling.SessionDetailsDTO{
+		SessionID: longID,
+		Title:     "Meeting",
+	}
+	view := renderMainMenu(ChatGroup{}, invalidSession)
+	if validKeyboard(view.keyboard) {
+		t.Fatal("menu accepted an oversized session callback")
+	}
+}
+
+func TestCommandsAddressedToAnotherBotAreNotAdmitted(t *testing.T) {
+	ctx := context.Background()
+	chats := &testRuntimeChats{
+		groups: make(map[int64]ChatGroup),
+	}
+	runtime := &Runtime{
+		chats:     chats,
+		usernames: []string{"SyncUpBot"},
+	}
+	updates := make(chan int64, 1)
+	executor := newUpdateExecutor(1, 2, 2, func(_ context.Context, _ string, update *models.Update) {
+		updates <- update.ID
+	})
+
+	update := testGroupMessage(-10, 20)
+	update.ID = 1
+	update.Message.Text = "/menu@AnotherBot"
+	if err := runtime.admit(ctx, executor, update); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(chats.groups) != 0 {
+		t.Fatal("command for another bot registered a group")
+	}
+
+	update = testGroupMessage(-10, 20)
+	update.ID = 2
+	update.Message.Text = "/menu@SyncUpBot"
+	if err := runtime.admit(ctx, executor, update); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(updates) != 1 || <-updates != 2 {
+		t.Fatal("executor did not admit only the command addressed to this bot")
+	}
+}
+
+func TestConfirmedDetailUsesTruthfulTimezoneFallback(t *testing.T) {
+	start := time.Date(2030, time.January, 10, 12, 0, 0, 0, time.UTC)
+	confirmed := scheduling.TimeRangeDTO{
+		Start: start,
+		End:   start.Add(time.Hour),
+	}
+	details := scheduling.SessionDetailsDTO{
+		SessionID:     "session",
+		Title:         "Meeting",
+		Status:        string(scheduling.SessionConfirmed),
+		ConfirmedTime: &confirmed,
+		Submissions: []scheduling.AvailabilitySubmissionDTO{
+			{
+				UserID:   "telegram:20",
+				TimeZone: "Invalid/Zone",
+				Ranges:   []scheduling.TimeRangeDTO{confirmed},
+			},
+		},
+	}
+	view := renderSessionDetail(ChatGroup{}, details, 0, 0)
+
+	if !strings.Contains(view.text, "UTC: 2030-01-10 12:00 UTC") || strings.Contains(view.text, "Invalid/Zone:") {
+		t.Fatalf("time zone fallback = %q", view.text)
+	}
+	if strings.Contains(view.text, "telegram:20") {
+		t.Fatalf("session detail exposed Task 17 submission details: %q", view.text)
 	}
 }

@@ -408,7 +408,7 @@ A normally received departure event removes the departing user's Open Session su
 
 ### Task 10. Main Menu, Public Callbacks, Session Listing and Details
 
-**Status:** Pending.  
+**Status:** Implemented; verification in actual Telegram groups remains pending.
 **Original task(s):** 14, 15 (plus relevant portions of 06)
 
 
@@ -463,6 +463,7 @@ All group Sessions persisted in SQLite can be accessed through Session listing a
 **Implementation**
 
 - Organize English and Korean message resources.
+- Replace the interim bilingual strings from Task 10 with a language-independent localization structure before introducing additional user-facing features.
 - Use English as the default language.
 - Implement the `/language` command.
 - Restrict language changes to administrators.
@@ -856,7 +857,7 @@ All essential functionality works together in the actual Telegram environment us
 
 ### Phase 3. First Usable Screens and Session Management
 
-- [ ] Task 10. Main Menu, Public Callbacks, Session Listing and Details
+- [x] Task 10. Main Menu, Public Callbacks, Session Listing and Details
 - [ ] Task 11. Group Language and Notification Settings
 - [ ] Task 12. Session Creation
 - [ ] Task 13. Session Title Modification

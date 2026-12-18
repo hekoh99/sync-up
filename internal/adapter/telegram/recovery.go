@@ -79,9 +79,6 @@ func (recovery *groupRecovery) setStatus(groupID string, status recoveryStatus) 
 // start discovers groups independently of polling. Limit startup work so a
 // backlog of recoveries cannot consume the whole bounded executor.
 func (recovery *groupRecovery) start() {
-	if recovery.scheduling == nil {
-		return
-	}
 	recovery.workers.Add(1)
 	go func() {
 		defer recovery.workers.Done()
@@ -248,10 +245,9 @@ func (runtime *Runtime) notifyDeparture(ctx context.Context, group ChatGroup) {
 }
 
 func (runtime *Runtime) sendWelcome(ctx context.Context, group ChatGroup) {
-	message := "Thanks for adding SyncUp. Grant the bot administrator access to enable scheduling. " +
-		"Scheduling features are under development."
+	message := "Thanks for adding SyncUp. Grant the bot administrator access, then use /menu to view sessions."
 	if group.Language == LanguageKorean {
-		message = "SyncUp을 추가해 주셔서 감사합니다. 일정 관리를 위해 봇에 관리자 권한을 부여해 주세요. 일정 관리 기능은 개발 중입니다."
+		message = "SyncUp을 추가해 주셔서 감사합니다. 봇에 관리자 권한을 부여한 다음 /menu로 세션을 확인하세요."
 	}
 	silent := group.NotificationMode == NotificationSilent
 	if err := runtime.sendGroupMessage(ctx, group.CurrentChatID, message, silent); err != nil {

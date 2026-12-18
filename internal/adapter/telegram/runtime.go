@@ -30,14 +30,14 @@ const (
 type telegramMessenger interface {
 	SendMessage(context.Context, *bot.SendMessageParams) (*models.Message, error)
 	AnswerCallbackQuery(context.Context, *bot.AnswerCallbackQueryParams) (bool, error)
+	EditMessageText(context.Context, *bot.EditMessageTextParams) (*models.Message, error)
 }
 
 type updateSource interface {
 	getUpdates(context.Context, int64) ([]json.RawMessage, error)
 }
 
-// Runtime receives ordered updates and dispatches them without exposing
-// Scheduling operations before authorization and recovery are implemented.
+// Runtime receives ordered updates and dispatches group work.
 type Runtime struct {
 	chats       ChatRepository
 	authorizer  *authorizer
@@ -50,9 +50,11 @@ type Runtime struct {
 	updateMutex sync.Mutex
 	lastUpdate  map[string]int64
 	startedAt   time.Time
+	getMe       func(context.Context) (*models.BotFullInfo, error)
+	usernames   []string
 }
 
-// NewRuntime prepares the development bot. The database and its repositories
+// NewRuntime prepares the bot. The database and its repositories
 // remain owned by the composition root.
 func NewRuntime(
 	token string,
@@ -83,6 +85,7 @@ func NewRuntime(
 		inputs:     NewInputStateManager(),
 		scheduling: service,
 		messenger:  messenger,
+		getMe:      messenger.GetMe,
 		poller:     &updatePoller{client: client, endpoint: "https://api.telegram.org/bot" + token + "/getUpdates"},
 		logger:     logger,
 	}, nil
@@ -91,13 +94,21 @@ func NewRuntime(
 // Run stops receiving on cancellation and allows accepted work to drain before
 // returning. The caller must close the shared database after Run returns.
 func (runtime *Runtime) Run(ctx context.Context) error {
+	identity, err := runtime.getMe(ctx)
+	if err != nil || identity == nil || identity.Username == "" ||
+		identity.ID != runtime.authorizer.botID {
+		return errors.New("unable to verify telegram bot identity")
+	}
+
+	runtime.usernames = append([]string{identity.Username}, identity.ActiveUsernames...)
+
 	executor := newUpdateExecutor(defaultWorkers, defaultQueueCapacity, defaultRecentUpdates, runtime.handleUpdate)
 	runtime.startedAt = time.Now()
 	runtime.lastUpdate = make(map[string]int64)
 	runtime.recovery = newGroupRecovery(runtime, executor, ctx)
 	runtime.recovery.start()
 
-	err := runtime.receive(ctx, executor)
+	err = runtime.receive(ctx, executor)
 	runtime.recovery.cancel()
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownGrace)
@@ -186,8 +197,20 @@ func (runtime *Runtime) admit(ctx context.Context, executor *updateExecutor, upd
 		return nil
 	}
 
+	if update.Message != nil {
+		fields := strings.Fields(update.Message.Text)
+		if len(fields) > 0 && strings.HasPrefix(fields[0], "/") &&
+			strings.Contains(fields[0], "@") && runtime.messageCommand(update.Message.Text) == "" {
+			return nil
+		}
+	}
+
 	if chat.Type == models.ChatTypePrivate {
-		if update.CallbackQuery != nil || (update.Message != nil && isStartCommand(update.Message.Text)) {
+		command := ""
+		if update.Message != nil {
+			command = runtime.messageCommand(update.Message.Text)
+		}
+		if update.CallbackQuery != nil || command == "start" || command == "menu" || command == "cancel" {
 			return executor.submit(ctx, "private:"+strconv.FormatInt(chat.ID, 10), update)
 		}
 		return nil
@@ -211,8 +234,9 @@ func (runtime *Runtime) admit(ctx context.Context, executor *updateExecutor, upd
 		return err
 	}
 	if update.Message != nil {
-		// Register the group, but ignore ordinary conversation.
-		return nil
+		if command := runtime.messageCommand(update.Message.Text); command != "start" && command != "menu" && command != "cancel" {
+			return nil
+		}
 	}
 
 	return executor.submit(ctx, group.GroupID, update)
@@ -279,14 +303,35 @@ func updateChat(update *models.Update) *models.Chat {
 	return nil
 }
 
-func isStartCommand(text string) bool {
+func (runtime *Runtime) messageCommand(text string) string {
 	fields := strings.Fields(text)
 	if len(fields) == 0 {
-		return false
+		return ""
 	}
 
-	command := strings.SplitN(fields[0], "@", 2)[0]
-	return command == "/start"
+	parts := strings.Split(fields[0], "@")
+	if len(parts) > 2 {
+		return ""
+	}
+
+	if len(parts) == 2 {
+		matched := false
+		for _, username := range runtime.usernames {
+			if username != "" && strings.EqualFold(parts[1], username) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return ""
+		}
+	}
+
+	command := parts[0]
+	if !strings.HasPrefix(command, "/") {
+		return ""
+	}
+	return strings.TrimPrefix(command, "/")
 }
 
 func (runtime *Runtime) recordGroupUpdate(groupID string, updateID int64) int64 {
@@ -316,76 +361,17 @@ func (runtime *Runtime) handleUpdate(ctx context.Context, groupID string, update
 	}
 
 	if update.CallbackQuery != nil {
-		message := "This action is not available yet."
-		chat := updateChat(update)
-		if chat != nil && (chat.Type == models.ChatTypeGroup || chat.Type == models.ChatTypeSupergroup) {
-			if runtime.authorizer == nil {
-				message = authorizationMessage(ErrAuthorizationUnavailable)
-			} else if member, err := runtime.authorizer.authorize(ctx, update, false); err != nil {
-				message = authorizationMessage(err)
-			} else if member.GroupID != groupID {
-				message = authorizationMessage(ErrAuthorizationUnavailable)
-			} else if runtime.scheduling != nil {
-				status := runtime.recovery.status(groupID)
-				if status == recoveryUnknown || status == recoveryBlocked {
-					runtime.recovery.recover(ctx, groupID)
-				}
-				if runtime.recovery.status(groupID) != recoveryReady {
-					message = "This group is not ready yet. Please try again later."
-				}
-			}
-		}
-
-		err := runtime.answerCallback(ctx, update.CallbackQuery.ID, message)
-		if err != nil {
-			runtime.logger.Warn("telegram callback acknowledgement failed")
-		}
+		runtime.handleCallback(ctx, groupID, update)
 		return
 	}
 
 	if update.Message != nil && update.Message.Chat.Type == models.ChatTypePrivate {
-		err := runtime.sendGuidance(ctx, update.Message.Chat.ID)
-		if err != nil {
-			runtime.logger.Warn("telegram guidance delivery failed")
-		}
+		runtime.handlePrivateCommand(ctx, update.Message.Chat.ID)
 		return
 	}
-
-	// Resolve the current Chat ID when queued group work executes, so queued
-	// work does not retain a superseded Chat ID after group migration.
-	if !strings.HasPrefix(groupID, "private:") && !strings.HasPrefix(groupID, "callback:") {
-		if _, err := runtime.chats.FindByGroupID(ctx, groupID); err != nil {
-			runtime.logger.Warn("telegram group lookup failed")
-		}
+	if update.Message != nil {
+		runtime.handleCommand(ctx, groupID, update)
 	}
-}
-
-func (runtime *Runtime) sendGuidance(ctx context.Context, chatID int64) error {
-	err := retryRateLimit(ctx, func() error {
-		_, err := runtime.messenger.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: chatID,
-			Text:   "Add SyncUp to a Telegram group. Scheduling features are under development.",
-		})
-		return err
-	})
-	if err != nil {
-		return errors.New("telegram guidance delivery failed")
-	}
-	return nil
-}
-
-func (runtime *Runtime) answerCallback(ctx context.Context, callbackID, message string) error {
-	err := retryRateLimit(ctx, func() error {
-		_, err := runtime.messenger.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
-			CallbackQueryID: callbackID,
-			Text:            message,
-		})
-		return err
-	})
-	if err != nil {
-		return errors.New("telegram callback acknowledgement failed")
-	}
-	return nil
 }
 
 // A rate limit is an explicit rejection; other send failures may have an
