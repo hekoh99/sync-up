@@ -79,6 +79,9 @@ func renderMainMenu(group ChatGroup, open *scheduling.SessionDetailsDTO) screen 
 
 	if open == nil {
 		view.text += message(group.Language, msgNoOpenSession)
+		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+			button(message(group.Language, msgCreateSession), "create"),
+		})
 	} else {
 		view.text += message(group.Language, msgMenuSession, open.Title, len(open.Submissions))
 		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
@@ -262,6 +265,16 @@ func renderSessionDetail(
 	if len(navigation) > 0 {
 		view.keyboard = append(view.keyboard, navigation)
 	}
+
+	if details.Status == string(scheduling.SessionOpen) {
+		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+			button(message(group.Language, msgRenameSession), "rename:"+details.SessionID),
+		})
+	}
+
+	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+		button(message(group.Language, msgDeleteSession), "delete:"+details.SessionID),
+	})
 
 	if page >= 0 {
 		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{

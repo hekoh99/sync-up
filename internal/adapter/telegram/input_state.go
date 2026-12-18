@@ -14,6 +14,7 @@ const inputStateTimeout = 30 * time.Minute
 var (
 	ErrInputAlreadyActive = errors.New("an input flow is already active")
 	ErrInputNotFound      = errors.New("input flow is missing or expired")
+	ErrInputExpired       = errors.New("input flow has expired")
 	ErrInputOutdated      = errors.New("input flow is outdated")
 	ErrInputReplyMismatch = errors.New("reply does not match the active prompt")
 	ErrInvalidInputState  = errors.New("invalid input state")
@@ -43,18 +44,27 @@ type InputState struct {
 	data            InputFlowData
 }
 
+type inputReplacement struct {
+	FlowID          string
+	PromptMessageID int64
+	Operation       string
+	SessionID       string
+}
+
 // InputStateManager stores temporary input independently for each group and user.
 // A new manager starts empty; no state is persisted across restarts.
 type InputStateManager struct {
-	mutex  sync.Mutex
-	states map[InputKey]InputState
-	now    func() time.Time
+	mutex        sync.Mutex
+	states       map[InputKey]InputState
+	replacements map[InputKey]inputReplacement
+	now          func() time.Time
 }
 
 func NewInputStateManager() *InputStateManager {
 	return &InputStateManager{
-		states: make(map[InputKey]InputState),
-		now:    time.Now,
+		states:       make(map[InputKey]InputState),
+		replacements: make(map[InputKey]inputReplacement),
+		now:          time.Now,
 	}
 }
 
@@ -118,6 +128,14 @@ func (manager *InputStateManager) GetForReply(key InputKey, replyToMessageID int
 	defer manager.mutex.Unlock()
 
 	now := manager.now()
+	previous, exists := manager.states[key]
+	if exists && expiredInputState(previous, now) &&
+		previous.PromptMessageID == replyToMessageID && replyToMessageID != 0 {
+		delete(manager.states, key)
+		delete(manager.replacements, key)
+		return InputState{}, ErrInputExpired
+	}
+
 	state, exists := manager.active(key, now)
 	if !exists {
 		return InputState{}, ErrInputNotFound
@@ -153,6 +171,10 @@ func (manager *InputStateManager) Update(key InputKey, flowID string, state Inpu
 	}
 	if current.Operation != state.Operation || current.SessionID != state.SessionID {
 		return InputState{}, ErrInputOutdated
+	}
+
+	if current.Step != state.Step || current.PromptMessageID != state.PromptMessageID {
+		delete(manager.replacements, key)
 	}
 
 	state.FlowID = current.FlowID
@@ -213,7 +235,146 @@ func (manager *InputStateManager) Remove(key InputKey, flowID string) error {
 	}
 
 	delete(manager.states, key)
+	delete(manager.replacements, key)
 	return nil
+}
+
+// MatchesReply performs a read-only check before authorization or API calls.
+func (manager *InputStateManager) MatchesReply(key InputKey, messageID int64) bool {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	state, exists := manager.states[key]
+	return exists && messageID != 0 && state.PromptMessageID == messageID
+}
+
+// RecordActivity refreshes an active flow only when its identity matches.
+func (manager *InputStateManager) RecordActivity(key InputKey, flowID string) error {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	now := manager.now()
+	state, exists := manager.active(key, now)
+	if !exists || state.FlowID != flowID {
+		return ErrInputOutdated
+	}
+
+	state.LastActivity = now
+	manager.states[key] = state
+
+	return nil
+}
+
+func (manager *InputStateManager) SetReplacement(key InputKey, replacement inputReplacement) error {
+	if replacement.FlowID == "" || replacement.PromptMessageID <= 0 ||
+		strings.TrimSpace(replacement.Operation) == "" {
+		return ErrInvalidInputState
+	}
+
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	now := manager.now()
+	state, exists := manager.active(key, now)
+	if !exists || state.FlowID != replacement.FlowID {
+		return ErrInputOutdated
+	}
+	if _, exists := manager.replacements[key]; exists {
+		return ErrInputAlreadyActive
+	}
+
+	state.LastActivity = now
+	manager.states[key] = state
+	manager.replacements[key] = replacement
+	return nil
+}
+
+func (manager *InputStateManager) HasReplacement(key InputKey, flowID string) bool {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	replacement, exists := manager.replacements[key]
+	return exists && replacement.FlowID == flowID
+}
+
+func (manager *InputStateManager) GetReplacement(
+	key InputKey,
+	flowID string,
+	promptID int64,
+) (inputReplacement, error) {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	state, exists := manager.active(key, manager.now())
+	replacement, pending := manager.replacements[key]
+	if !exists || !pending || state.FlowID != flowID || replacement.FlowID != flowID ||
+		replacement.PromptMessageID != promptID {
+		return inputReplacement{}, ErrInputOutdated
+	}
+
+	return replacement, nil
+}
+
+// GetReplacementForAction records activity only for the current confirmation screen.
+func (manager *InputStateManager) GetReplacementForAction(
+	key InputKey,
+	flowID string,
+	promptID int64,
+) (inputReplacement, error) {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	now := manager.now()
+	state, exists := manager.active(key, now)
+	replacement, pending := manager.replacements[key]
+	if !exists || !pending || state.FlowID != flowID || replacement.FlowID != flowID ||
+		replacement.PromptMessageID != promptID {
+		return inputReplacement{}, ErrInputOutdated
+	}
+
+	state.LastActivity = now
+	manager.states[key] = state
+
+	return replacement, nil
+}
+
+func (manager *InputStateManager) CancelReplacement(key InputKey, flowID string, promptID int64) error {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	now := manager.now()
+	state, exists := manager.active(key, now)
+	replacement, pending := manager.replacements[key]
+	if !exists || !pending || state.FlowID != flowID || replacement.FlowID != flowID ||
+		replacement.PromptMessageID != promptID {
+		return ErrInputOutdated
+	}
+
+	state.LastActivity = now
+	manager.states[key] = state
+	delete(manager.replacements, key)
+	return nil
+}
+
+func (manager *InputStateManager) ConfirmReplacement(
+	key InputKey,
+	flowID string,
+	promptID int64,
+	newState InputState,
+) (InputState, error) {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	now := manager.now()
+	state, exists := manager.active(key, now)
+	replacement, pending := manager.replacements[key]
+	if !exists || !pending || state.FlowID != flowID || replacement.FlowID != flowID ||
+		replacement.PromptMessageID != promptID || replacement.Operation != newState.Operation ||
+		replacement.SessionID != newState.SessionID || !validInput(key, newState) {
+		return InputState{}, ErrInputOutdated
+	}
+
+	return manager.newState(key, newState, now)
 }
 
 // InvalidateSession removes all input targeting one Session in a group.
@@ -229,7 +390,10 @@ func (manager *InputStateManager) InvalidateSession(groupID, sessionID string) i
 	for key, state := range manager.states {
 		if key.GroupID == groupID && state.SessionID == sessionID {
 			delete(manager.states, key)
+			delete(manager.replacements, key)
 			removed++
+		} else if key.GroupID == groupID && manager.replacements[key].SessionID == sessionID {
+			delete(manager.replacements, key)
 		}
 	}
 
@@ -242,6 +406,7 @@ func (manager *InputStateManager) ClearUser(key InputKey) {
 	defer manager.mutex.Unlock()
 
 	delete(manager.states, key)
+	delete(manager.replacements, key)
 }
 
 // ClearGroup removes temporary input when the bot leaves a group.
@@ -253,6 +418,7 @@ func (manager *InputStateManager) ClearGroup(groupID string) int {
 	for key := range manager.states {
 		if key.GroupID == groupID {
 			delete(manager.states, key)
+			delete(manager.replacements, key)
 			removed++
 		}
 	}
@@ -270,6 +436,7 @@ func (manager *InputStateManager) PruneExpired() int {
 	for key, state := range manager.states {
 		if expiredInputState(state, now) {
 			delete(manager.states, key)
+			delete(manager.replacements, key)
 			removed++
 		}
 	}
@@ -282,6 +449,7 @@ func (manager *InputStateManager) active(key InputKey, now time.Time) (InputStat
 	state, exists := manager.states[key]
 	if exists && expiredInputState(state, now) {
 		delete(manager.states, key)
+		delete(manager.replacements, key)
 		return InputState{}, false
 	}
 
@@ -298,6 +466,7 @@ func (manager *InputStateManager) newState(key InputKey, state InputState, now t
 	state.LastActivity = now
 	state.data = nil
 	manager.states[key] = state
+	delete(manager.replacements, key)
 
 	return inputStateSnapshot(state), nil
 }

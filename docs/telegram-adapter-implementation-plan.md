@@ -511,7 +511,7 @@ Silent mode makes Bot group messages silent; Off suppresses automatic announceme
 
 ### Task 12. Session Creation
 
-**Status:** Pending.  
+**Status:** Implemented; verification in actual Telegram groups remains pending.
 **Original task(s):** 16 (plus relevant portions of 06)
 
 **Implementation**
@@ -528,6 +528,8 @@ Silent mode makes Bot group messages silent; Off suppresses automatic announceme
 
 - Connect InputStateManager to the first actual input flow: prompt reply correlation, 30-minute inactivity, cancellation, resumption, and explicit confirmation before replacing an active flow. Complete and reuse user-specific callback validation for input flows (including replacement confirmation): bind to actual group, owner, target Session when applicable, FlowID and current step/screen identity; reject expired, outdated and other-user requests. Keep callback data within 1–64 UTF-8 bytes using short references to in-memory state as needed. Never accept an earlier screen merely because its FlowID is still current. Apply these rules to all later restricted buttons. Validate membership and current persisted state before final operations. Keep API/DB calls outside InputStateManager locks. Do not repeat successful mutations after failed refresh or notification. Expose creation in the main menu only after it works.
 
+An unconfirmed replacement is stored separately from the current input, which remains usable. A valid replacement request or decision renews the input inactivity timeout; invalid or outdated actions do not. Filter unrelated replies before membership checks and recovery. Selective title prompts identify their initiating user; current group membership and input ownership are still checked when a reply arrives. Terminal Session errors invalidate the affected flow, while recoverable failures leave it available for retry.
+
 **Completion Criteria**
 
 A Session can be created through Telegram and persisted in SQLite. The created Session remains accessible after a Bot restart.
@@ -535,7 +537,7 @@ A Session can be created through Telegram and persisted in SQLite. The created S
 
 ### Task 13. Session Title Modification
 
-**Status:** Pending.  
+**Status:** Implemented; verification in actual Telegram groups remains pending.
 **Original task(s):** 17
 
 **Implementation**
@@ -556,7 +558,7 @@ An Open Session's title can be modified and persisted. Confirmed Sessions cannot
 
 ### Task 14. Session Deletion
 
-**Status:** Pending.  
+**Status:** Implemented; verification in actual Telegram groups remains pending.
 **Original task(s):** 18 (plus relevant portions of 06)
 
 **Implementation**
@@ -859,9 +861,9 @@ All essential functionality works together in the actual Telegram environment us
 
 - [x] Task 10. Main Menu, Public Callbacks, Session Listing and Details
 - [x] Task 11. Group Language and Notification Settings
-- [ ] Task 12. Session Creation
-- [ ] Task 13. Session Title Modification
-- [ ] Task 14. Session Deletion
+- [x] Task 12. Session Creation
+- [x] Task 13. Session Title Modification
+- [x] Task 14. Session Deletion
 
 
 ### Phase 4. Availability and Confirmation

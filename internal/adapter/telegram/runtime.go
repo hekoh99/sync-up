@@ -234,7 +234,7 @@ func (runtime *Runtime) admit(ctx context.Context, executor *updateExecutor, upd
 		return err
 	}
 	if update.Message != nil {
-		if command := runtime.messageCommand(update.Message.Text); !supportedCommand(command) {
+		if command := runtime.messageCommand(update.Message.Text); !supportedCommand(command) && update.Message.ReplyToMessage == nil {
 			return nil
 		}
 	}
@@ -379,6 +379,11 @@ func (runtime *Runtime) handleUpdate(ctx context.Context, groupID string, update
 		return
 	}
 	if update.Message != nil {
+		if update.Message.ReplyToMessage != nil && !supportedCommand(runtime.messageCommand(update.Message.Text)) {
+			runtime.handleTitleReply(ctx, groupID, update)
+			return
+		}
+
 		runtime.handleCommand(ctx, groupID, update)
 	}
 }

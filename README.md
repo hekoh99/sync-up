@@ -67,7 +67,8 @@ Stop the process with Ctrl-C or SIGTERM to drain accepted updates. This runtime
 is for development only. In a group, `/start` and `/menu` display the menu
 and allow members to browse existing Sessions; `/cancel` clears their active
 input. Administrators can use `/language` and `/notifications` to change group
-settings. Session creation and editing are planned in later tasks.
+settings. Members can create Sessions, rename Open Sessions, and delete Open
+or Confirmed Sessions; availability editing is planned in a later task.
 It does reconcile existing Open Session submissions against current Telegram
 membership at startup and after administrator access is restored. Observed
 member departures can also remove Open Session submissions. Real Telegram

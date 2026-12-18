@@ -1240,7 +1240,8 @@ func TestRuntimeRunWithTelegramHTTP(t *testing.T) {
 		1:  testMember(models.ChatMemberTypeAdministrator, false),
 		10: testMember(models.ChatMemberTypeMember, false),
 	}}
-	service, err := scheduling.NewService(&recoveryTestRepository{}, time.Now, func() string { return "session" })
+	repository := &recoveryTestRepository{}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "session" })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1667,10 +1668,18 @@ func TestRuntimeAcknowledgesUnauthorizedGroupCallback(t *testing.T) {
 }
 
 type recoveryTestRepository struct {
-	session *scheduling.Session
+	session     *scheduling.Session
+	updates     int
+	updateError error
 }
 
 func (repository *recoveryTestRepository) Create(_ context.Context, session *scheduling.Session) error {
+	if repository.session != nil && repository.session.Status() == scheduling.SessionOpen {
+		return &scheduling.Error{
+			Kind: scheduling.Conflict,
+		}
+	}
+
 	repository.session = session
 	return nil
 }
@@ -1701,9 +1710,21 @@ func (repository *recoveryTestRepository) FindOpenSessionRecoveryTargets(context
 	return nil, nil
 }
 
-func (repository *recoveryTestRepository) Delete(context.Context, string) error { return nil }
+func (repository *recoveryTestRepository) Delete(_ context.Context, id string) error {
+	if repository.session == nil || repository.session.ID() != id {
+		return &scheduling.Error{Kind: scheduling.NotFound}
+	}
+
+	repository.session = nil
+	return nil
+}
 
 func (repository *recoveryTestRepository) Update(ctx context.Context, id string, change func(*scheduling.Session) error) error {
+	repository.updates++
+	if repository.updateError != nil {
+		return repository.updateError
+	}
+
 	session, err := repository.Get(ctx, id)
 	if err != nil {
 		return err
@@ -1716,11 +1737,18 @@ type recoveryTestMessenger struct {
 	callbacks []*bot.AnswerCallbackQueryParams
 	edits     []*bot.EditMessageTextParams
 	editError error
+	sendError error
 }
 
 func (messenger *recoveryTestMessenger) SendMessage(_ context.Context, params *bot.SendMessageParams) (*models.Message, error) {
 	messenger.messages = append(messenger.messages, params)
-	return &models.Message{}, nil
+	if messenger.sendError != nil {
+		return nil, messenger.sendError
+	}
+
+	return &models.Message{
+		ID: len(messenger.messages),
+	}, nil
 }
 
 func (messenger *recoveryTestMessenger) AnswerCallbackQuery(
@@ -2879,5 +2907,799 @@ func TestLanguageChoicesUseSupportedNativeNames(t *testing.T) {
 
 	if Language("unsupported").IsSupported() {
 		t.Fatal("unsupported language was accepted")
+	}
+}
+
+func TestSessionCreationRenameAndDeletionFlows(t *testing.T) {
+	ctx := context.Background()
+	groupID := "telegram:-10"
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-10: {
+				GroupID:          groupID,
+				CurrentChatID:    -10,
+				Language:         LanguageEnglish,
+				NotificationMode: NotificationOff,
+			},
+		},
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeMember, false),
+			21: testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+	repository := &recoveryTestRepository{}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "session-id" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+	runtime.recovery.setStatus(groupID, recoveryReady)
+
+	callback := &models.Update{
+		ID: 1,
+		CallbackQuery: &models.CallbackQuery{
+			ID: "callback",
+			From: models.User{
+				ID:        20,
+				FirstName: "😀 J",
+			},
+			Data: "create",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{
+					ID: 50,
+					Chat: models.Chat{
+						ID:   -10,
+						Type: models.ChatTypeGroup,
+					},
+				},
+			},
+		},
+	}
+	runtime.handleUpdate(ctx, groupID, callback)
+	key := InputKey{
+		GroupID: groupID,
+		UserID:  "telegram:20",
+	}
+	state, err := runtime.inputs.Get(key)
+	if err != nil || state.Operation != flowCreate || state.PromptMessageID == 0 {
+		t.Fatalf("creation flow = %+v, %v", state, err)
+	}
+	forceReply, ok := messenger.messages[0].ReplyMarkup.(*models.ForceReply)
+	if !ok || !forceReply.Selective {
+		t.Fatal("title prompt did not request a reply")
+	}
+
+	entities := messenger.messages[0].Entities
+	if len(entities) != 1 || entities[0].Type != models.MessageEntityTypeTextMention ||
+		entities[0].User == nil || entities[0].User.ID != 20 || entities[0].Length != 4 {
+		t.Fatalf("title prompt did not target its owner: %+v", entities)
+	}
+
+	reply := testGroupMessage(-10, 21)
+	reply.Message.Text = "other user"
+	reply.Message.ReplyToMessage = &models.Message{ID: int(state.PromptMessageID)}
+	runtime.handleUpdate(ctx, groupID, reply)
+	if repository.session != nil {
+		t.Fatal("another user's reply created a session")
+	}
+
+	reply.Message.From.ID = 20
+	reply.Message.ReplyToMessage.ID++
+	runtime.handleUpdate(ctx, groupID, reply)
+	if repository.session != nil {
+		t.Fatal("uncorrelated reply created a session")
+	}
+
+	reply.Message.ReplyToMessage.ID = int(state.PromptMessageID)
+	reply.Message.Text = strings.Repeat("가", 51)
+	runtime.handleUpdate(ctx, groupID, reply)
+	if repository.session != nil {
+		t.Fatal("invalid title created a session")
+	}
+
+	reply.Message.Text = "  팀 회의  "
+	runtime.handleUpdate(ctx, groupID, reply)
+	if repository.session == nil || repository.session.Title() != "팀 회의" {
+		t.Fatal("trimmed Unicode title was not created")
+	}
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("completed creation input remained active")
+	}
+
+	callback.ID++
+	callback.CallbackQuery.Data = "rename:session-id"
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.Operation != flowRename {
+		t.Fatal("rename flow did not start")
+	}
+	originalPrompt := state.PromptMessageID
+
+	callback.ID++
+	callback.CallbackQuery.Data = "delete:session-id"
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.Step != stepTitle || state.PromptMessageID != originalPrompt {
+		t.Fatal("replacement prompt changed the original input")
+	}
+	pendingPrompt := int64(len(messenger.messages))
+	if _, err := runtime.inputs.GetReplacement(key, state.FlowID, pendingPrompt); err != nil {
+		t.Fatal("starting another flow did not ask for replacement")
+	}
+
+	callback.ID++
+	callback.CallbackQuery.Data = "flow:replace_no:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(pendingPrompt)
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.Step != stepTitle || state.PromptMessageID != originalPrompt {
+		t.Fatal("declining replacement did not restore the original flow")
+	}
+
+	reply.Message.Text = " Renamed "
+	reply.Message.ReplyToMessage.ID = int(originalPrompt)
+	messenger.sendError = errors.New("delivery unavailable")
+	runtime.handleUpdate(ctx, groupID, reply)
+	if repository.session.Title() != "Renamed" {
+		t.Fatal("rename was not saved")
+	}
+
+	messenger.sendError = nil
+	writesAfterRename := repository.updates
+	runtime.handleUpdate(ctx, groupID, reply)
+	if repository.updates != writesAfterRename {
+		t.Fatal("failed result delivery caused rename to be repeated")
+	}
+
+	callback.ID++
+	callback.CallbackQuery.Data = "delete:session-id"
+	callback.CallbackQuery.Message.Message.ID = 50
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.Operation != flowDelete {
+		t.Fatal("deletion flow did not start")
+	}
+
+	otherKey := InputKey{
+		GroupID: groupID,
+		UserID:  "telegram:21",
+	}
+	_, err = runtime.inputs.Start(otherKey, InputState{
+		Operation: "edit",
+		SessionID: "session-id",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callback.ID++
+	callback.CallbackQuery.Data = "flow:delete:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	callback.CallbackQuery.From.ID = 21
+	runtime.handleUpdate(ctx, groupID, callback)
+	if repository.session == nil {
+		t.Fatal("another user confirmed deletion")
+	}
+
+	callback.CallbackQuery.From.ID = 20
+	callback.CallbackQuery.Message.Message.ID++
+	runtime.handleUpdate(ctx, groupID, callback)
+	if repository.session == nil {
+		t.Fatal("outdated screen confirmed deletion")
+	}
+
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	messenger.sendError = errors.New("delivery unavailable")
+	runtime.handleUpdate(ctx, groupID, callback)
+	if repository.session != nil {
+		t.Fatal("deletion did not remove the session")
+	}
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgDeletionDone) {
+		t.Fatal("failed result delivery concealed the successful deletion")
+	}
+
+	messenger.sendError = nil
+	if _, err := runtime.inputs.Get(otherKey); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("deletion did not invalidate other input targeting the session")
+	}
+
+	runtime.handleUpdate(ctx, groupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("replayed deletion was not rejected")
+	}
+
+	confirmed, err := scheduling.NewSession("confirmed", groupID, "Confirmed", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := confirmed.SubmitAvailability("telegram:20", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+	if err := confirmed.Confirm(timeRange, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	repository.session = confirmed
+	callback.CallbackQuery.Message.Message.ID = 50
+	callback.CallbackQuery.Data = "rename:confirmed"
+	runtime.handleUpdate(ctx, groupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgSessionClosed) {
+		t.Fatal("confirmed session allowed a rename flow")
+	}
+
+	callback.CallbackQuery.Data = "delete:confirmed"
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.SessionID != "confirmed" {
+		t.Fatal("confirmed session deletion flow did not start")
+	}
+
+	callback.CallbackQuery.Data = "flow:delete:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if repository.session != nil {
+		t.Fatal("confirmed session was not deleted")
+	}
+}
+
+func TestSessionFlowReplacementExpiryAndDeliveryPolicy(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)
+	groupID := "telegram:-10"
+	group := ChatGroup{
+		GroupID:          groupID,
+		CurrentChatID:    -10,
+		Language:         LanguageEnglish,
+		NotificationMode: NotificationDefault,
+	}
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{-10: group},
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+	repository := &recoveryTestRepository{}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.inputs.now = func() time.Time { return now }
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+	runtime.recovery.setStatus(groupID, recoveryReady)
+
+	callback := &models.Update{
+		ID: 1,
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "callback",
+			From: models.User{ID: 20},
+			Data: "create",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{
+					ID:   10,
+					Chat: models.Chat{ID: -10, Type: models.ChatTypeGroup},
+				},
+			},
+		},
+	}
+	runtime.handleUpdate(ctx, groupID, callback)
+	key := InputKey{
+		GroupID: groupID,
+		UserID:  "telegram:20",
+	}
+	original, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(29 * time.Minute)
+	messenger.sendError = errors.New("prompt delivery failed")
+	runtime.handleUpdate(ctx, groupID, callback)
+	active, err := runtime.inputs.Get(key)
+	if err != nil || !active.LastActivity.Equal(now) || runtime.inputs.HasReplacement(key, original.FlowID) {
+		t.Fatal("valid replacement request did not renew input after failed prompt delivery")
+	}
+
+	messenger.sendError = nil
+	now = now.Add(29 * time.Minute)
+	runtime.handleUpdate(ctx, groupID, callback)
+	pending, err := runtime.inputs.GetReplacement(key, original.FlowID, int64(len(messenger.messages)))
+	if err != nil || pending.Operation != flowCreate {
+		t.Fatal("replacement confirmation was not created")
+	}
+
+	current, err := runtime.inputs.Get(key)
+	if err != nil || current.FlowID != original.FlowID || current.Step != original.Step ||
+		current.SessionID != original.SessionID || current.PromptMessageID != original.PromptMessageID ||
+		!current.LastActivity.Equal(now) {
+		t.Fatal("pending replacement changed the active input")
+	}
+
+	callback.CallbackQuery.Data = "flow:replace_yes:" + pending.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(pending.PromptMessageID)
+	runtime.handleUpdate(ctx, groupID, callback)
+	replacement, err := runtime.inputs.Get(key)
+	if err != nil || replacement.FlowID == original.FlowID || replacement.Step != stepTitle {
+		t.Fatal("replacement did not create a new flow")
+	}
+
+	runtime.handleUpdate(ctx, groupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("old replacement confirmation remained valid")
+	}
+
+	now = now.Add(30 * time.Minute)
+	reply := testGroupMessage(-10, 20)
+	reply.Message.Text = "Late title"
+	reply.Message.ReplyToMessage = &models.Message{
+		ID: int(replacement.PromptMessageID),
+	}
+	count := len(messenger.messages)
+	runtime.handleUpdate(ctx, groupID, reply)
+	if len(messenger.messages) != count+1 || messenger.messages[count].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("expired title reply did not receive an expiration response")
+	}
+
+	callback.CallbackQuery.Data = "create"
+	callback.CallbackQuery.Message.Message.ID = 10
+	runtime.handleUpdate(ctx, groupID, callback)
+	active, err = runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(ctx, groupID, callback)
+	pendingID := int64(len(messenger.messages))
+	if _, err := runtime.inputs.GetReplacement(key, active.FlowID, pendingID); err != nil {
+		t.Fatal("replacement confirmation was not created")
+	}
+
+	reply.Message.Text = "Original remains usable"
+	reply.Message.ReplyToMessage.ID = int(active.PromptMessageID)
+	runtime.handleUpdate(ctx, groupID, reply)
+	if repository.session == nil || repository.session.Title() != "Original remains usable" {
+		t.Fatal("original prompt stopped working while replacement was pending")
+	}
+
+	callback.CallbackQuery.Data = "flow:replace_yes:" + active.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(pendingID)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("replacement remained valid after the original flow completed")
+	}
+
+	for _, testCase := range []struct {
+		mode          NotificationMode
+		defaultSilent bool
+		wantSilent    bool
+	}{
+		{mode: NotificationDefault, defaultSilent: false, wantSilent: false},
+		{mode: NotificationDefault, defaultSilent: true, wantSilent: true},
+		{mode: NotificationSilent, defaultSilent: false, wantSilent: true},
+		{mode: NotificationOff, defaultSilent: true, wantSilent: false},
+	} {
+		group.NotificationMode = testCase.mode
+		before := len(messenger.messages)
+		runtime.sendMutationResponse(ctx, group, "result", nil, testCase.defaultSilent)
+		if len(messenger.messages) != before+1 || messenger.messages[before].DisableNotification != testCase.wantSilent {
+			t.Fatalf("result delivery for %s: %+v", testCase.mode, messenger.messages[before:])
+		}
+	}
+}
+
+func TestDeletingPendingReplacementPreservesOriginalInput(t *testing.T) {
+	manager := NewInputStateManager()
+	key := InputKey{
+		GroupID: "group",
+		UserID:  "user",
+	}
+	state, err := manager.Start(key, InputState{
+		Operation:       flowRename,
+		SessionID:       "original",
+		Step:            stepTitle,
+		PromptMessageID: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pending := inputReplacement{
+		FlowID:          state.FlowID,
+		PromptMessageID: 20,
+		Operation:       flowDelete,
+		SessionID:       "deleted",
+	}
+	if err := manager.SetReplacement(key, pending); err != nil {
+		t.Fatal(err)
+	}
+
+	manager.InvalidateSession("group", "deleted")
+	current, err := manager.Get(key)
+	if err != nil || current.SessionID != "original" || current.Step != stepTitle || current.PromptMessageID != 10 {
+		t.Fatalf("original input after deletion = %+v, %v", current, err)
+	}
+	if manager.HasReplacement(key, state.FlowID) {
+		t.Fatal("deleted replacement target remained pending")
+	}
+
+	if err := manager.SetReplacement(key, pending); err != nil {
+		t.Fatal(err)
+	}
+
+	current.Step = "next"
+	if _, err := manager.Update(key, current.FlowID, current); err != nil {
+		t.Fatal(err)
+	}
+	if manager.HasReplacement(key, state.FlowID) {
+		t.Fatal("replacement remained valid after the active screen changed")
+	}
+}
+
+func TestUnrelatedRepliesDoNotAuthorizeOrStartRecovery(t *testing.T) {
+	ctx := context.Background()
+	groupID := "telegram:-10"
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-10: {
+				GroupID:       groupID,
+				CurrentChatID: -10,
+			},
+		},
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+	service, err := scheduling.NewService(&recoveryTestRepository{}, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+
+	key := InputKey{
+		GroupID: groupID,
+		UserID:  "telegram:20",
+	}
+	_, err = runtime.inputs.Start(key, InputState{
+		Operation:       flowCreate,
+		Step:            stepTitle,
+		PromptMessageID: 42,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reply := testGroupMessage(-10, 20)
+	reply.Message.Text = "unrelated conversation"
+	reply.Message.ReplyToMessage = &models.Message{
+		ID: 41,
+	}
+	runtime.handleUpdate(ctx, groupID, reply)
+	if len(lookup.calls) != 0 || len(messenger.messages) != 0 ||
+		runtime.recovery.status(groupID) != recoveryUnknown {
+		t.Fatal("unrelated reply triggered authorization, recovery, or a response")
+	}
+
+	reply.Message.ReplyToMessage.ID = 42
+	reply.Message.Text = strings.Repeat("x", 51)
+	runtime.handleUpdate(ctx, groupID, reply)
+	if len(lookup.calls) == 0 || len(messenger.messages) != 1 {
+		t.Fatal("matching reply did not reach authorized input handling")
+	}
+}
+
+func TestTitleFlowInvalidationDependsOnFailure(t *testing.T) {
+	ctx := context.Background()
+	groupID := "telegram:-10"
+	session, err := scheduling.NewSession("session", groupID, "Original", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repository := &recoveryTestRepository{
+		session: session,
+	}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "new" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-10: {
+				GroupID:       groupID,
+				CurrentChatID: -10,
+			},
+		},
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+	runtime := &Runtime{
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  &recoveryTestMessenger{},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+	runtime.recovery.setStatus(groupID, recoveryReady)
+
+	key := InputKey{
+		GroupID: groupID,
+		UserID:  "telegram:20",
+	}
+	_, err = runtime.inputs.Start(key, InputState{
+		Operation:       flowRename,
+		SessionID:       "session",
+		Step:            stepTitle,
+		PromptMessageID: 42,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reply := testGroupMessage(-10, 20)
+	reply.Message.Text = "New title"
+	reply.Message.ReplyToMessage = &models.Message{
+		ID: 42,
+	}
+	repository.updateError = &scheduling.Error{
+		Kind: scheduling.Internal,
+	}
+	runtime.handleUpdate(ctx, groupID, reply)
+	if _, err := runtime.inputs.Get(key); err != nil {
+		t.Fatal("temporary error discarded the input")
+	}
+
+	repository.updateError = &scheduling.Error{
+		Kind: scheduling.InvalidState,
+	}
+	runtime.handleUpdate(ctx, groupID, reply)
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("invalid session state did not discard the input")
+	}
+
+	_, err = runtime.inputs.Start(key, InputState{
+		Operation:       flowRename,
+		SessionID:       "session",
+		Step:            stepTitle,
+		PromptMessageID: 42,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repository.updateError = nil
+	repository.session = nil
+	runtime.handleUpdate(ctx, groupID, reply)
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("deleted session did not invalidate the rename input")
+	}
+
+	_, err = runtime.inputs.Start(key, InputState{
+		Operation:       flowCreate,
+		Step:            stepTitle,
+		PromptMessageID: 42,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repository.session = session
+	runtime.handleUpdate(ctx, groupID, reply)
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("competing open session did not invalidate creation input")
+	}
+}
+
+func TestReplacementActivityExtendsInputTimeout(t *testing.T) {
+	manager := NewInputStateManager()
+	now := time.Date(2030, time.January, 1, 12, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
+
+	key := InputKey{
+		GroupID: "group",
+		UserID:  "user",
+	}
+	original, err := manager.Start(key, InputState{
+		Operation:       flowRename,
+		SessionID:       "session",
+		Step:            stepTitle,
+		PromptMessageID: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(29 * time.Minute)
+	pending := inputReplacement{
+		FlowID:          original.FlowID,
+		PromptMessageID: 20,
+		Operation:       flowDelete,
+		SessionID:       "session",
+	}
+	if err := manager.SetReplacement(key, pending); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := manager.Get(key)
+	if err != nil || !state.LastActivity.Equal(now) || state.Step != original.Step ||
+		state.PromptMessageID != original.PromptMessageID {
+		t.Fatalf("replacement request activity = %+v, %v", state, err)
+	}
+
+	lastValidActivity := now
+	now = now.Add(20 * time.Minute)
+	if _, err := manager.GetReplacementForAction(key, original.FlowID, 21); !errors.Is(err, ErrInputOutdated) {
+		t.Fatalf("wrong screen = %v", err)
+	}
+	if err := manager.CancelReplacement(key, "other-flow", 20); !errors.Is(err, ErrInputOutdated) {
+		t.Fatalf("wrong flow = %v", err)
+	}
+	if err := manager.RecordActivity(key, "other-flow"); !errors.Is(err, ErrInputOutdated) {
+		t.Fatalf("wrong flow activity = %v", err)
+	}
+	if err := manager.SetReplacement(key, pending); !errors.Is(err, ErrInputAlreadyActive) {
+		t.Fatalf("duplicate replacement = %v", err)
+	}
+
+	state, err = manager.Get(key)
+	if err != nil || !state.LastActivity.Equal(lastValidActivity) {
+		t.Fatalf("invalid actions extended input = %+v, %v", state, err)
+	}
+
+	now = lastValidActivity.Add(29 * time.Minute)
+	if _, err := manager.GetReplacementForAction(key, original.FlowID, 20); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err = manager.Get(key)
+	if err != nil || !state.LastActivity.Equal(now) {
+		t.Fatalf("valid confirmation activity = %+v, %v", state, err)
+	}
+
+	now = now.Add(29 * time.Minute)
+	if err := manager.CancelReplacement(key, original.FlowID, 20); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelledAt := now
+	state, err = manager.Get(key)
+	if err != nil || !state.LastActivity.Equal(cancelledAt) {
+		t.Fatalf("valid cancellation activity = %+v, %v", state, err)
+	}
+
+	now = cancelledAt.Add(29 * time.Minute)
+	if _, err := manager.Get(key); err != nil {
+		t.Fatalf("input expired before renewed deadline: %v", err)
+	}
+
+	now = cancelledAt.Add(30 * time.Minute)
+	if _, err := manager.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatalf("input did not expire at renewed deadline: %v", err)
+	}
+}
+
+func TestReplacementConfirmationRenewsAndRejectsExpiredInputs(t *testing.T) {
+	manager := NewInputStateManager()
+	now := time.Date(2030, time.January, 1, 12, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
+
+	key := InputKey{
+		GroupID: "group",
+		UserID:  "user",
+	}
+	state, err := manager.Start(key, InputState{
+		Operation: "first",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pending := inputReplacement{
+		FlowID:          state.FlowID,
+		PromptMessageID: 10,
+		Operation:       "second",
+	}
+	if err := manager.SetReplacement(key, pending); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(29 * time.Minute)
+	next, err := manager.ConfirmReplacement(key, state.FlowID, 10, InputState{
+		Operation: "second",
+	})
+	if err != nil || !next.LastActivity.Equal(now) || next.FlowID == state.FlowID {
+		t.Fatalf("confirmed replacement = %+v, %v", next, err)
+	}
+
+	pending = inputReplacement{
+		FlowID:          next.FlowID,
+		PromptMessageID: 11,
+		Operation:       "third",
+	}
+	if err := manager.SetReplacement(key, pending); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(30 * time.Minute)
+	if _, err := manager.GetReplacementForAction(key, next.FlowID, 11); !errors.Is(err, ErrInputOutdated) {
+		t.Fatalf("expired confirmation = %v", err)
+	}
+	if _, err := manager.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatalf("expired input was revived: %v", err)
 	}
 }

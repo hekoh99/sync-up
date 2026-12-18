@@ -136,7 +136,7 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 	}
 
 	adminRequired := strings.HasPrefix(callback.Data, "settings:")
-	group, _, err := runtime.requestAccess(ctx, groupID, update, adminRequired)
+	group, member, err := runtime.requestAccess(ctx, groupID, update, adminRequired)
 	if err != nil {
 		response = requestError(group.Language, err)
 		return
@@ -149,6 +149,21 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 	}
 
 	parts := strings.Split(callback.Data, ":")
+
+	if callback.Data == "create" {
+		response = runtime.beginSessionFlow(ctx, group, member, &callback.From, flowCreate, "")
+		return
+	}
+
+	if len(parts) == 2 && (parts[0] == flowRename || parts[0] == flowDelete) && parts[1] != "" {
+		response = runtime.beginSessionFlow(ctx, group, member, &callback.From, parts[0], parts[1])
+		return
+	}
+
+	if len(parts) > 0 && parts[0] == "flow" {
+		response = runtime.handleFlowCallback(ctx, group, member, callback, parts)
+		return
+	}
 
 	var view screen
 	updated := false

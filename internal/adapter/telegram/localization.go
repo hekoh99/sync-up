@@ -8,6 +8,27 @@ import (
 type messageKey string
 
 const (
+	msgUserFallback               messageKey = "user_fallback"
+	msgDeletionDone               messageKey = "deletion_done"
+	msgCreateSession              messageKey = "create_session"
+	msgRenameSession              messageKey = "rename_session"
+	msgDeleteSession              messageKey = "delete_session"
+	msgTitlePrompt                messageKey = "title_prompt"
+	msgRenamePrompt               messageKey = "rename_prompt"
+	msgTitleInvalid               messageKey = "title_invalid"
+	msgDeletePrompt               messageKey = "delete_prompt"
+	msgConfirmDelete              messageKey = "confirm_delete"
+	msgCancelFlow                 messageKey = "cancel_flow"
+	msgReplacePrompt              messageKey = "replace_prompt"
+	msgReplaceYes                 messageKey = "replace_yes"
+	msgReplaceNo                  messageKey = "replace_no"
+	msgFlowUnavailable            messageKey = "flow_unavailable"
+	msgFlowKept                   messageKey = "flow_kept"
+	msgSessionCreated             messageKey = "session_created"
+	msgSessionRenamed             messageKey = "session_renamed"
+	msgSessionDeleted             messageKey = "session_deleted"
+	msgSessionConflict            messageKey = "session_conflict"
+	msgSessionClosed              messageKey = "session_closed"
 	msgSettingsSavedRefreshFailed messageKey = "settings_saved_refresh_failed"
 	msgMenuSession                messageKey = "menu_session"
 	msgSessionSummary             messageKey = "session_summary"
@@ -53,6 +74,27 @@ const (
 // messageResources keeps translations independent from interaction logic.
 var messageResources = map[Language]map[messageKey]string{
 	LanguageEnglish: {
+		msgUserFallback:               "User",
+		msgDeletionDone:               "Session deleted.",
+		msgCreateSession:              "Create session",
+		msgRenameSession:              "Rename",
+		msgDeleteSession:              "Delete",
+		msgTitlePrompt:                "Reply to this message with a title (1–50 characters).",
+		msgRenamePrompt:               "Reply with a new title (1–50 characters).\nCurrent title: %s",
+		msgTitleInvalid:               "Enter a nonempty title of at most 50 characters.",
+		msgDeletePrompt:               "Deletion cannot be undone.\nDelete “%s”?",
+		msgConfirmDelete:              "Delete permanently",
+		msgCancelFlow:                 "Cancel",
+		msgReplacePrompt:              "You already have an active input. Discard it and start the new action?",
+		msgReplaceYes:                 "Discard and continue",
+		msgReplaceNo:                  "Keep current input",
+		msgFlowUnavailable:            "This input is unavailable or has expired.",
+		msgFlowKept:                   "Your existing input is still active.",
+		msgSessionCreated:             "Session created: %s",
+		msgSessionRenamed:             "Session renamed: %s",
+		msgSessionDeleted:             "Session deleted: %s",
+		msgSessionConflict:            "An open session already exists.",
+		msgSessionClosed:              "This session is no longer open.",
 		msgSettingsSavedRefreshFailed: "Settings updated, but this screen could not be refreshed.",
 		msgMenuSession:                "\n%s\nSubmissions: %d",
 		msgSessionSummary:             "%s\nStatus: %s\nSubmissions: %d",
@@ -95,6 +137,27 @@ var messageResources = map[Language]map[messageKey]string{
 		msgSettingsSaved:              "Settings updated.",
 	},
 	LanguageKorean: {
+		msgUserFallback:               "사용자",
+		msgDeletionDone:               "세션이 삭제되었습니다.",
+		msgCreateSession:              "세션 만들기",
+		msgRenameSession:              "이름 변경",
+		msgDeleteSession:              "삭제",
+		msgTitlePrompt:                "이 메시지에 제목을 답장하세요 (1–50자).",
+		msgRenamePrompt:               "새 제목을 답장하세요 (1–50자).\n현재 제목: %s",
+		msgTitleInvalid:               "공백이 아닌 50자 이하의 제목을 입력하세요.",
+		msgDeletePrompt:               "삭제는 되돌릴 수 없습니다.\n“%s” 세션을 삭제할까요?",
+		msgConfirmDelete:              "영구 삭제",
+		msgCancelFlow:                 "취소",
+		msgReplacePrompt:              "이미 진행 중인 입력이 있습니다. 버리고 새 작업을 시작할까요?",
+		msgReplaceYes:                 "버리고 계속",
+		msgReplaceNo:                  "기존 입력 유지",
+		msgFlowUnavailable:            "입력을 사용할 수 없거나 만료되었습니다.",
+		msgFlowKept:                   "기존 입력을 계속할 수 있습니다.",
+		msgSessionCreated:             "세션 생성: %s",
+		msgSessionRenamed:             "세션 이름 변경: %s",
+		msgSessionDeleted:             "세션 삭제: %s",
+		msgSessionConflict:            "이미 열린 세션이 있습니다.",
+		msgSessionClosed:              "이 세션은 더 이상 열려 있지 않습니다.",
 		msgSettingsSavedRefreshFailed: "설정은 변경되었지만 화면을 새로 고칠 수 없습니다.",
 		msgMenuSession:                "\n%s\n제출: %d",
 		msgSessionSummary:             "%s\n상태: %s\n제출: %d",
