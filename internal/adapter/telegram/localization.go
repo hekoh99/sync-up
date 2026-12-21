@@ -8,6 +8,12 @@ import (
 type messageKey string
 
 const (
+	msgWithdrawAvailability       messageKey = "withdraw_availability"
+	msgWithdrawPrompt             messageKey = "withdraw_prompt"
+	msgConfirmWithdraw            messageKey = "confirm_withdraw"
+	msgNoAvailability             messageKey = "no_availability"
+	msgWithdrawalDone             messageKey = "withdrawal_done"
+	msgWithdrawalResult           messageKey = "withdrawal_result"
 	msgUserFallback               messageKey = "user_fallback"
 	msgDeletionDone               messageKey = "deletion_done"
 	msgCreateSession              messageKey = "create_session"
@@ -74,6 +80,12 @@ const (
 // messageResources keeps translations independent from interaction logic.
 var messageResources = map[Language]map[messageKey]string{
 	LanguageEnglish: {
+		msgWithdrawAvailability:       "Withdraw availability",
+		msgWithdrawPrompt:             "Your time zone and all submitted ranges will be removed.\nWithdraw availability from “%s”?",
+		msgConfirmWithdraw:            "Withdraw",
+		msgNoAvailability:             "You have no availability to withdraw from this session.",
+		msgWithdrawalDone:             "Your availability was withdrawn.",
+		msgWithdrawalResult:           "Availability withdrawn from: %s",
 		msgUserFallback:               "User",
 		msgDeletionDone:               "Session deleted.",
 		msgCreateSession:              "Create session",
@@ -137,6 +149,12 @@ var messageResources = map[Language]map[messageKey]string{
 		msgSettingsSaved:              "Settings updated.",
 	},
 	LanguageKorean: {
+		msgWithdrawAvailability:       "가능 시간 철회",
+		msgWithdrawPrompt:             "시간대와 제출한 모든 시간이 삭제됩니다.\n“%s”의 가능 시간을 철회할까요?",
+		msgConfirmWithdraw:            "철회",
+		msgNoAvailability:             "이 세션에서 철회할 가능 시간이 없습니다.",
+		msgWithdrawalDone:             "가능 시간을 철회했습니다.",
+		msgWithdrawalResult:           "가능 시간 철회: %s",
 		msgUserFallback:               "사용자",
 		msgDeletionDone:               "세션이 삭제되었습니다.",
 		msgCreateSession:              "세션 만들기",

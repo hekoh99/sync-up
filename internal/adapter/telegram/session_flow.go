@@ -14,12 +14,16 @@ import (
 )
 
 const (
-	flowCreate = "create"
-	flowRename = "rename"
-	flowDelete = "delete"
-	stepTitle  = "title"
-	stepDelete = "delete"
+	flowCreate   = "create"
+	flowRename   = "rename"
+	flowDelete   = "delete"
+	flowWithdraw = "withdraw"
+	stepTitle    = "title"
+	stepDelete   = "delete"
+	stepWithdraw = "withdraw"
 )
+
+var errNoAvailability = errors.New("availability submission does not exist")
 
 func (runtime *Runtime) beginSessionFlow(
 	ctx context.Context,
@@ -29,7 +33,7 @@ func (runtime *Runtime) beginSessionFlow(
 	operation string,
 	sessionID string,
 ) string {
-	if err := runtime.validateSessionFlow(ctx, group.GroupID, operation, sessionID); err != nil {
+	if err := runtime.validateSessionFlow(ctx, group.GroupID, member.UserID, operation, sessionID); err != nil {
 		return sessionFlowError(group.Language, err)
 	}
 
@@ -80,6 +84,8 @@ func (runtime *Runtime) beginSessionFlow(
 	}
 	if operation == flowDelete {
 		state.Step = stepDelete
+	} else if operation == flowWithdraw {
+		state.Step = stepWithdraw
 	}
 
 	state, err = runtime.inputs.Start(key, state)
@@ -94,7 +100,13 @@ func (runtime *Runtime) beginSessionFlow(
 	return ""
 }
 
-func (runtime *Runtime) validateSessionFlow(ctx context.Context, groupID, operation, sessionID string) error {
+func (runtime *Runtime) validateSessionFlow(
+	ctx context.Context,
+	groupID string,
+	userID string,
+	operation string,
+	sessionID string,
+) error {
 	if operation == flowCreate {
 		open, err := runtime.scheduling.GetOpenSession(ctx, groupID)
 		if err != nil {
@@ -107,7 +119,7 @@ func (runtime *Runtime) validateSessionFlow(ctx context.Context, groupID, operat
 		}
 		return nil
 	}
-	if operation != flowRename && operation != flowDelete {
+	if operation != flowRename && operation != flowDelete && operation != flowWithdraw {
 		return errInvalidCallback
 	}
 
@@ -115,11 +127,22 @@ func (runtime *Runtime) validateSessionFlow(ctx context.Context, groupID, operat
 	if err != nil {
 		return err
 	}
-	if operation == flowRename && details.Status != string(scheduling.SessionOpen) {
+	if (operation == flowRename || operation == flowWithdraw) && details.Status != string(scheduling.SessionOpen) {
 		return &scheduling.Error{
 			Kind: scheduling.InvalidState,
 		}
 	}
+
+	if operation == flowWithdraw {
+		submission, err := runtime.scheduling.GetMyAvailability(ctx, sessionID, groupID, userID)
+		if err != nil {
+			return err
+		}
+		if submission == nil {
+			return errNoAvailability
+		}
+	}
+
 	return nil
 }
 
@@ -130,14 +153,14 @@ func (runtime *Runtime) showSessionPrompt(
 	state InputState,
 	user *models.User,
 ) error {
-	if err := runtime.validateSessionFlow(ctx, group.GroupID, state.Operation, state.SessionID); err != nil {
+	if err := runtime.validateSessionFlow(ctx, group.GroupID, key.UserID, state.Operation, state.SessionID); err != nil {
 		return err
 	}
 
 	text := message(group.Language, msgTitlePrompt)
 	var keyboard [][]models.InlineKeyboardButton
 	targetUser := user
-	if state.Operation == flowRename || state.Operation == flowDelete {
+	if state.Operation == flowRename || state.Operation == flowDelete || state.Operation == flowWithdraw {
 		details, err := runtime.scheduling.GetSession(ctx, state.SessionID, group.GroupID)
 		if err != nil {
 			return err
@@ -145,12 +168,21 @@ func (runtime *Runtime) showSessionPrompt(
 
 		if state.Operation == flowRename {
 			text = message(group.Language, msgRenamePrompt, details.Title)
-		} else {
+		} else if state.Operation == flowDelete {
 			text = message(group.Language, msgDeletePrompt, details.Title)
 			targetUser = nil
 			keyboard = [][]models.InlineKeyboardButton{
 				{
 					button(message(group.Language, msgConfirmDelete), "flow:delete:"+state.FlowID),
+					button(message(group.Language, msgCancelFlow), "flow:cancel:"+state.FlowID),
+				},
+			}
+		} else {
+			text = message(group.Language, msgWithdrawPrompt, details.Title)
+			targetUser = nil
+			keyboard = [][]models.InlineKeyboardButton{
+				{
+					button(message(group.Language, msgConfirmWithdraw), "flow:withdraw:"+state.FlowID),
 					button(message(group.Language, msgCancelFlow), "flow:cancel:"+state.FlowID),
 				},
 			}
@@ -311,7 +343,8 @@ func (runtime *Runtime) handleFlowCallback(
 
 	switch parts[1] {
 	case "cancel":
-		if state.Step != stepDelete || state.Operation != flowDelete {
+		if (state.Step != stepDelete || state.Operation != flowDelete) &&
+			(state.Step != stepWithdraw || state.Operation != flowWithdraw) {
 			return message(group.Language, msgFlowUnavailable)
 		}
 		if err := runtime.inputs.Remove(key, state.FlowID); err != nil {
@@ -337,6 +370,28 @@ func (runtime *Runtime) handleFlowCallback(
 		text := message(group.Language, msgSessionDeleted, details.Title)
 		runtime.sendMutationResponse(ctx, group, text, nil, false)
 		return message(group.Language, msgDeletionDone)
+	case "withdraw":
+		if state.Step != stepWithdraw || state.Operation != flowWithdraw {
+			return message(group.Language, msgFlowUnavailable)
+		}
+
+		if err := runtime.inputs.RecordActivity(key, state.FlowID); err != nil {
+			return message(group.Language, msgFlowUnavailable)
+		}
+
+		removed, err := runtime.scheduling.WithdrawAvailability(ctx, state.SessionID, group.GroupID, member.UserID)
+		if err != nil {
+			runtime.invalidateFailedFlow(key, state, err)
+			return sessionFlowError(group.Language, err)
+		}
+
+		_ = runtime.inputs.Remove(key, state.FlowID)
+		if !removed {
+			return message(group.Language, msgNoAvailability)
+		}
+
+		runtime.showWithdrawalResult(ctx, group, state.SessionID)
+		return message(group.Language, msgWithdrawalDone)
 	default:
 		return message(group.Language, msgFlowUnavailable)
 	}
@@ -363,7 +418,7 @@ func (runtime *Runtime) handleReplacement(
 		return message(group.Language, msgFlowKept)
 	}
 
-	err = runtime.validateSessionFlow(ctx, group.GroupID, pending.Operation, pending.SessionID)
+	err = runtime.validateSessionFlow(ctx, group.GroupID, key.UserID, pending.Operation, pending.SessionID)
 	if err != nil {
 		if invalidatesFlow(pending.Operation, err) {
 			_ = runtime.inputs.CancelReplacement(key, parts[2], promptID)
@@ -379,6 +434,8 @@ func (runtime *Runtime) handleReplacement(
 	}
 	if newState.Operation == flowDelete {
 		newState.Step = stepDelete
+	} else if newState.Operation == flowWithdraw {
+		newState.Step = stepWithdraw
 	}
 
 	newState, err = runtime.inputs.ConfirmReplacement(key, parts[2], promptID, newState)
@@ -395,6 +452,10 @@ func (runtime *Runtime) handleReplacement(
 }
 
 func invalidatesFlow(operation string, err error) bool {
+	if errors.Is(err, errNoAvailability) {
+		return true
+	}
+
 	var classified *scheduling.Error
 	if !errors.As(err, &classified) {
 		return false
@@ -417,6 +478,10 @@ func (runtime *Runtime) invalidateFailedFlow(key InputKey, state InputState, err
 }
 
 func sessionFlowError(language Language, err error) string {
+	if errors.Is(err, errNoAvailability) {
+		return message(language, msgNoAvailability)
+	}
+
 	var classified *scheduling.Error
 	if errors.As(err, &classified) {
 		switch classified.Kind {
@@ -449,6 +514,19 @@ func (runtime *Runtime) showMutationResult(
 		view.text = text + "\n\n" + view.text
 		runtime.sendMutationResponse(ctx, group, view.text, view.keyboard, silent)
 	}
+}
+
+func (runtime *Runtime) showWithdrawalResult(ctx context.Context, group ChatGroup, sessionID string) {
+	details, err := runtime.scheduling.GetSession(ctx, sessionID, group.GroupID)
+	if err != nil {
+		runtime.logger.Warn("telegram session refresh failed", "group_id", group.GroupID, "error", err)
+		runtime.sendMutationResponse(ctx, group, message(group.Language, msgWithdrawalDone), nil, true)
+		return
+	}
+
+	view := renderSessionDetail(group, details, -1, 0)
+	view.text = message(group.Language, msgWithdrawalResult, details.Title) + "\n\n" + view.text
+	runtime.sendMutationResponse(ctx, group, view.text, view.keyboard, true)
 }
 
 func (runtime *Runtime) sendMutationResponse(

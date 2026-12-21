@@ -87,6 +87,12 @@ func renderMainMenu(group ChatGroup, open *scheduling.SessionDetailsDTO) screen 
 		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
 			button(message(group.Language, msgCurrentSession), detailCallback(open.SessionID, -1, -1)),
 		})
+
+		if len(open.Submissions) > 0 {
+			view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+				button(message(group.Language, msgWithdrawAvailability), "withdraw:"+open.SessionID),
+			})
+		}
 	}
 
 	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
@@ -270,6 +276,12 @@ func renderSessionDetail(
 		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
 			button(message(group.Language, msgRenameSession), "rename:"+details.SessionID),
 		})
+
+		if len(details.Submissions) > 0 {
+			view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+				button(message(group.Language, msgWithdrawAvailability), "withdraw:"+details.SessionID),
+			})
+		}
 	}
 
 	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{

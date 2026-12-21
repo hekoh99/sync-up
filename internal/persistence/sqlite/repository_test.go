@@ -1251,14 +1251,27 @@ func TestServiceGroupUseCasesWithSQLite(t *testing.T) {
 	if err != nil || open == nil || open.SessionID != current.SessionID || len(open.Submissions) != 2 {
 		t.Fatalf("open session: %+v, %v", open, err)
 	}
-	requireKind(t, service.WithdrawAvailability(ctx, current.SessionID, "other-group", "user"), scheduling.Forbidden)
-	if err := service.WithdrawAvailability(ctx, current.SessionID, "group", "user"); err != nil {
-		t.Fatal(err)
+	_, err = service.WithdrawAvailability(ctx, current.SessionID, "other-group", "user")
+	requireKind(t, err, scheduling.Forbidden)
+	if removed, err := service.WithdrawAvailability(ctx, current.SessionID, "group", "user"); err != nil || !removed {
+		t.Fatalf("withdrawal = %v, %v", removed, err)
 	}
 	mine, err := service.GetMyAvailability(ctx, current.SessionID, "group", "user")
 	if err != nil || mine != nil {
 		t.Fatalf("withdrawn submission: %+v, %v", mine, err)
 	}
+
+	var remainingRanges int
+	row := repository.readDB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM availability_ranges WHERE session_id = ? AND user_id = ?",
+		current.SessionID,
+		"user",
+	)
+	err = row.Scan(&remainingRanges)
+	if err != nil || remainingRanges != 0 {
+		t.Fatalf("withdrawal retained availability ranges: %d, %v", remainingRanges, err)
+	}
+
 	if _, err := service.SubmitAvailability(ctx, current.SessionID, "group", "user", "Asia/Seoul", availability); err != nil {
 		t.Fatal(err)
 	}

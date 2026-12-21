@@ -3703,3 +3703,332 @@ func TestReplacementConfirmationRenewsAndRejectsExpiredInputs(t *testing.T) {
 		t.Fatalf("expired input was revived: %v", err)
 	}
 }
+
+func TestAvailabilityWithdrawalFlow(t *testing.T) {
+	ctx := context.Background()
+	currentTime := time.Now()
+	groupID := "telegram:-10"
+	session, err := scheduling.NewSession("session", groupID, "Meeting", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SubmitAvailability("telegram:20", "Asia/Seoul", availability); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SubmitAvailability("telegram:21", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	repository := &recoveryTestRepository{
+		session: session,
+	}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "new" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	group := ChatGroup{
+		GroupID:          groupID,
+		CurrentChatID:    -10,
+		Language:         LanguageEnglish,
+		NotificationMode: NotificationDefault,
+	}
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{-10: group},
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeMember, false),
+			21: testMember(models.ChatMemberTypeMember, false),
+			22: testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer runtime.recovery.cancel()
+	runtime.recovery.setStatus(groupID, recoveryReady)
+	runtime.inputs.now = func() time.Time { return currentTime }
+
+	open, err := service.GetOpenSession(ctx, groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	menu := renderMainMenu(group, open)
+	details, err := service.GetSession(ctx, "session", groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := renderSessionDetail(group, details, 0, 0)
+	for _, view := range []screen{menu, detail} {
+		found := false
+		for _, row := range view.keyboard {
+			for _, item := range row {
+				if item.CallbackData == "withdraw:session" {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatal("withdrawal was not exposed on an open session screen")
+		}
+	}
+
+	callback := &models.Update{
+		ID: 1,
+		CallbackQuery: &models.CallbackQuery{
+			ID:   "callback",
+			From: models.User{ID: 22},
+			Data: "withdraw:session",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{
+					ID: 50,
+					Chat: models.Chat{
+						ID:   -10,
+						Type: models.ChatTypeGroup,
+					},
+				},
+			},
+		},
+	}
+	runtime.handleUpdate(ctx, groupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgNoAvailability) {
+		t.Fatal("member without a submission was not told withdrawal is unavailable")
+	}
+
+	key := InputKey{
+		GroupID: groupID,
+		UserID:  "telegram:20",
+	}
+	editing, err := runtime.inputs.Start(key, InputState{
+		Operation:       "edit_availability",
+		SessionID:       "session",
+		Step:            "editing",
+		PromptMessageID: 70,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callback.CallbackQuery.From.ID = 20
+	runtime.handleUpdate(ctx, groupID, callback)
+	pendingPrompt := int64(len(messenger.messages))
+	if _, err := runtime.inputs.GetReplacement(key, editing.FlowID, pendingPrompt); err != nil {
+		t.Fatal("withdrawal did not request confirmation before replacing an edit")
+	}
+	current, err := runtime.inputs.Get(key)
+	if err != nil || current.FlowID != editing.FlowID || current.Step != "editing" {
+		t.Fatal("withdrawal changed an edit before replacement was confirmed")
+	}
+
+	callback.CallbackQuery.Data = "flow:replace_yes:" + editing.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(pendingPrompt)
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err := runtime.inputs.Get(key)
+	if err != nil || state.Operation != flowWithdraw || state.Step != stepWithdraw {
+		t.Fatalf("withdrawal input = %+v, %v", state, err)
+	}
+	if !strings.Contains(messenger.messages[len(messenger.messages)-1].Text, "time zone") {
+		t.Fatal("confirmation did not explain the entire withdrawal")
+	}
+
+	otherKey := InputKey{
+		GroupID: groupID,
+		UserID:  "telegram:21",
+	}
+	_, err = runtime.inputs.Start(otherKey, InputState{
+		Operation: "edit_availability",
+		SessionID: "session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callback.CallbackQuery.Data = "flow:withdraw:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	callback.CallbackQuery.From.ID = 21
+	runtime.handleUpdate(ctx, groupID, callback)
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); !exists {
+		t.Fatal("another member withdrew the owner's availability")
+	}
+
+	callback.CallbackQuery.From.ID = 20
+	callback.CallbackQuery.Message.Message.ID++
+	runtime.handleUpdate(ctx, groupID, callback)
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); !exists {
+		t.Fatal("an outdated confirmation withdrew availability")
+	}
+
+	removed, err := service.WithdrawAvailability(ctx, "session", groupID, "telegram:20")
+	if err != nil || !removed {
+		t.Fatalf("concurrent withdrawal = %v, %v", removed, err)
+	}
+
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	messageCount := len(messenger.messages)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if len(messenger.messages) != messageCount ||
+		messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgNoAvailability) {
+		t.Fatal("no-op withdrawal produced a false announcement")
+	}
+
+	if err := session.SubmitAvailability("telegram:20", "Asia/Seoul", availability); err != nil {
+		t.Fatal(err)
+	}
+	callback.CallbackQuery.Data = "withdraw:session"
+	callback.CallbackQuery.Message.Message.ID = 50
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callback.CallbackQuery.Data = "flow:cancel:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); !exists {
+		t.Fatal("cancelling withdrawal removed availability")
+	}
+
+	callback.CallbackQuery.Data = "withdraw:session"
+	callback.CallbackQuery.Message.Message.ID = 50
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	currentTime = currentTime.Add(29 * time.Minute)
+	otherState, err := runtime.inputs.Get(otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.inputs.Update(otherKey, otherState.FlowID, otherState); err != nil {
+		t.Fatal(err)
+	}
+
+	currentTime = currentTime.Add(time.Minute)
+	callback.CallbackQuery.Data = "flow:withdraw:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("expired withdrawal confirmation was accepted")
+	}
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); !exists {
+		t.Fatal("expired confirmation removed availability")
+	}
+
+	callback.CallbackQuery.Data = "withdraw:session"
+	callback.CallbackQuery.Message.Message.ID = 50
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callback.CallbackQuery.Data = "flow:withdraw:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	messageCount = len(messenger.messages)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if len(messenger.messages) != messageCount+1 || !messenger.messages[messageCount].DisableNotification {
+		t.Fatal("successful withdrawal did not send one silent result")
+	}
+
+	mine, err := service.GetMyAvailability(ctx, "session", groupID, "telegram:20")
+	if err != nil || mine != nil {
+		t.Fatalf("withdrawal retained availability or time zone: %+v, %v", mine, err)
+	}
+	other, err := service.GetMyAvailability(ctx, "session", groupID, "telegram:21")
+	if err != nil || other == nil {
+		t.Fatal("withdrawal removed another member's submission")
+	}
+	if _, err := runtime.inputs.Get(otherKey); err != nil {
+		t.Fatal("withdrawal cleared another member's editing state")
+	}
+
+	runtime.handleUpdate(ctx, groupID, callback)
+	if len(messenger.messages) != messageCount+1 {
+		t.Fatal("replayed withdrawal sent another result")
+	}
+
+	if err := session.SubmitAvailability("telegram:20", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+	callback.CallbackQuery.Data = "withdraw:session"
+	callback.CallbackQuery.Message.Message.ID = 50
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	messenger.sendError = errors.New("result delivery failed")
+	callback.CallbackQuery.Data = "flow:withdraw:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgWithdrawalDone) {
+		t.Fatal("failed result delivery concealed the successful withdrawal")
+	}
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); exists {
+		t.Fatal("failed result delivery prevented withdrawal")
+	}
+
+	messenger.sendError = nil
+	writesAfterWithdrawal := repository.updates
+	runtime.handleUpdate(ctx, groupID, callback)
+	if repository.updates != writesAfterWithdrawal {
+		t.Fatal("failed result delivery caused withdrawal to be repeated")
+	}
+
+	if err := session.SubmitAvailability("telegram:20", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+	callback.CallbackQuery.Data = "withdraw:session"
+	callback.CallbackQuery.Message.Message.ID = 50
+	runtime.handleUpdate(ctx, groupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := session.Confirm(timeRange, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	callback.CallbackQuery.Data = "flow:withdraw:" + state.FlowID
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	messageCount = len(messenger.messages)
+	runtime.handleUpdate(ctx, groupID, callback)
+	if len(messenger.messages) != messageCount ||
+		messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgSessionClosed) {
+		t.Fatal("confirmed session allowed or announced withdrawal")
+	}
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); !exists {
+		t.Fatal("withdrawal changed a confirmed session")
+	}
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("confirmed session left the withdrawal input active")
+	}
+}

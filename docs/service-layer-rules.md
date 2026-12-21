@@ -99,7 +99,7 @@ strings; `availability` is an `Availability`, `selected` a `TimeRange`, and
 | `UpdateTimeZone` | `sessionID, groupID, userID, timeZone` | None. |
 | `GetMyAvailability` | `sessionID, groupID, userID` | `*AvailabilitySubmissionDTO`; nil if absent. |
 | `SubmitAvailability` | `sessionID, groupID, userID, timeZone, availability` | Whether the successful write replaced an existing submission. |
-| `WithdrawAvailability` | `sessionID, groupID, userID` | None. |
+| `WithdrawAvailability` | `sessionID, groupID, userID` | Whether the successful update removed a submission. |
 | `HandleMemberDeparture` | `groupID, departedUserID` | Whether a submission was removed. |
 | `HandleMemberDepartureFromSession` | `sessionID, groupID, departedUserID` | Whether a submission was removed from the specified Session. |
 | `GetCommonAvailability` | `sessionID, groupID, minimumDuration` | `CommonAvailabilityDTO` |
@@ -151,6 +151,10 @@ the Session Open. All these mutations are rejected after confirmation.
 `SubmitAvailability` returns whether the successful update replaced a
 submission. Its result is meaningful only when no error is returned; callback
 retries recompute it from the state used by the successful update.
+
+`WithdrawAvailability` likewise reports whether the successful update removed
+a submission. Its outcome is meaningful only when no error is returned and is
+recomputed if the repository retries the update callback.
 
 A missing target Session returns `NotFound`. None of these methods follows a
 new Open Session if the requested Session was confirmed or deleted.

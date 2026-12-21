@@ -583,7 +583,7 @@ The target Session and its associated Scheduling data are removed from SQLite. O
 
 ### Task 15. Availability Withdrawal
 
-**Status:** Pending.  
+**Status:** Implemented; verification in actual Telegram groups remains pending.
 **Original task(s):** 19 (plus relevant portions of 06)
 
 **Implementation**
@@ -597,6 +597,8 @@ The target Session and its associated Scheduling data are removed from SQLite. O
 - Display the withdrawal result and apply the notification policy.
 
 - Apply the shared input ownership, expiry and confirmation rules. Invalidate the requesting user's matching editing state only. Expose withdrawal wherever an existing submission is available, without requiring submission UI to exist yet.
+
+The Scheduling withdrawal operation reports the outcome of its successful atomic update. A no-op withdrawal is acknowledged without a withdrawal announcement.
 
 **Completion Criteria**
 
@@ -868,7 +870,7 @@ All essential functionality works together in the actual Telegram environment us
 
 ### Phase 4. Availability and Confirmation
 
-- [ ] Task 15. Availability Withdrawal
+- [x] Task 15. Availability Withdrawal
 - [ ] Task 16. Availability Submission and Editing
 - [ ] Task 17. Submitted Availability Viewing and Display Name Resolution
 - [ ] Task 18. Common Availability Viewing

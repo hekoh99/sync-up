@@ -155,7 +155,8 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 		return
 	}
 
-	if len(parts) == 2 && (parts[0] == flowRename || parts[0] == flowDelete) && parts[1] != "" {
+	if len(parts) == 2 && parts[1] != "" &&
+		(parts[0] == flowRename || parts[0] == flowDelete || parts[0] == flowWithdraw) {
 		response = runtime.beginSessionFlow(ctx, group, member, &callback.From, parts[0], parts[1])
 		return
 	}

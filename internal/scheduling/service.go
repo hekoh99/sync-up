@@ -249,20 +249,30 @@ func (s *Service) SubmitAvailability(
 	return replaced, nil
 }
 
-// 사용자가 직접 자기가 제출한 availability를 삭제하는 메서드. Open 상태에서만 가능.
-func (s *Service) WithdrawAvailability(ctx context.Context, sessionID, groupID, userID string) error {
+// WithdrawAvailability reports whether the successful update removed a submission.
+func (s *Service) WithdrawAvailability(ctx context.Context, sessionID, groupID, userID string) (bool, error) {
+	var removed bool
+
 	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		removed = false
+
 		if err := requireGroup(session, groupID); err != nil {
 			return err
 		}
 
-		return session.RemoveAvailability(userID)
+		_, exists := session.FindSubmissionByUserID(userID)
+		if err := session.RemoveAvailability(userID); err != nil {
+			return err
+		}
+
+		removed = exists
+		return nil
 	})
 	if err != nil {
-		return serviceRepositoryError("Service.WithdrawAvailability", err)
+		return false, serviceRepositoryError("Service.WithdrawAvailability", err)
 	}
 
-	return nil
+	return removed, nil
 }
 
 // 사용자가 채팅방을 나갈 때에 대한 처리.
