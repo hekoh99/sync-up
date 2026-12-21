@@ -124,6 +124,10 @@ func (runtime *Runtime) beginInputFlow(
 
 	state, err = runtime.inputs.Start(key, state)
 	if err != nil {
+		if errors.Is(err, ErrInputAlreadyActive) {
+			return message(group.Language, msgFlowUnavailable)
+		}
+
 		return actionError(group.Language)
 	}
 
@@ -158,7 +162,8 @@ func (runtime *Runtime) validateInputFlow(
 		return nil
 	}
 
-	if operation != flowRename && operation != flowDelete && operation != flowWithdraw && operation != flowAvailability {
+	if operation != flowRename && operation != flowDelete && operation != flowWithdraw &&
+		operation != flowAvailability && operation != flowConfirm {
 		return errInvalidCallback
 	}
 
@@ -167,7 +172,7 @@ func (runtime *Runtime) validateInputFlow(
 		return err
 	}
 
-	if (operation == flowRename || operation == flowWithdraw || operation == flowAvailability) &&
+	if (operation == flowRename || operation == flowWithdraw || operation == flowAvailability || operation == flowConfirm) &&
 		details.Status != string(scheduling.SessionOpen) {
 		return &scheduling.Error{
 			Kind: scheduling.InvalidState,
@@ -197,6 +202,10 @@ func (runtime *Runtime) showInputPrompt(
 ) error {
 	if state.Operation == flowAvailability {
 		return runtime.startAvailability(ctx, group, key, state, user)
+	}
+
+	if state.Operation == flowConfirm {
+		return runtime.startConfirmation(ctx, group, key, state)
 	}
 
 	if err := runtime.validateInputFlow(ctx, group.GroupID, key.UserID, state.Operation, state.SessionID); err != nil {
@@ -325,6 +334,10 @@ func (runtime *Runtime) handleReplacement(
 	if parts[1] == "replace_no" {
 		if err := runtime.inputs.CancelReplacement(key, parts[2], promptID); err != nil {
 			return message(group.Language, msgFlowUnavailable)
+		}
+
+		if pending.orphaned {
+			return message(group.Language, msgReplacementCancelled)
 		}
 
 		return message(group.Language, msgFlowKept)

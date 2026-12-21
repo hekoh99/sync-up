@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/hekoh99/sync-up/internal/scheduling"
 	"github.com/hekoh99/sync-up/internal/timezone"
@@ -665,7 +664,7 @@ func (runtime *Runtime) handleAvailabilityCallback(
 	}
 
 	view := renderAvailability(group, state.FlowID, updated)
-	err = runtime.editAvailabilityScreen(ctx, group, callback.Message.Message.ID, view)
+	err = runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
 	if err != nil {
 		return availabilityDeliveryError(group.Language)
 	}
@@ -705,7 +704,7 @@ func (runtime *Runtime) refreshAvailabilityScreen(
 	}
 
 	view := renderAvailability(group, state.FlowID, snapshot)
-	return runtime.editAvailabilityScreen(ctx, group, messageID, view)
+	return runtime.editScreen(ctx, group, messageID, view)
 }
 
 func availabilityIndexOnPage(index int, indexes []int, page int) bool {
@@ -756,31 +755,6 @@ func validAvailabilityAction(view, action, argument string) bool {
 	}
 
 	return false
-}
-
-func (runtime *Runtime) editAvailabilityScreen(ctx context.Context, group ChatGroup, messageID int, view screen) error {
-	if !validKeyboard(view.keyboard) {
-		return ErrInvalidInputState
-	}
-
-	keyboard := view.keyboard
-
-	if keyboard == nil {
-		keyboard = [][]models.InlineKeyboardButton{}
-	}
-
-	return retryRateLimit(ctx, func() error {
-		_, err := runtime.messenger.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    group.CurrentChatID,
-			MessageID: messageID,
-			Text:      screenText(view.text),
-			ReplyMarkup: &models.InlineKeyboardMarkup{
-				InlineKeyboard: keyboard,
-			},
-		})
-
-		return err
-	})
 }
 
 func (runtime *Runtime) submitAvailability(
@@ -844,7 +818,7 @@ func (runtime *Runtime) submitAvailability(
 				keyboard: keyboard,
 			}
 
-			if editError := runtime.editAvailabilityScreen(ctx, group, callback.Message.Message.ID, view); editError != nil {
+			if editError := runtime.editScreen(ctx, group, callback.Message.Message.ID, view); editError != nil {
 				runtime.logger.Warn("telegram availability result update failed", "group_id", group.GroupID)
 			}
 		} else {
@@ -871,7 +845,7 @@ func (runtime *Runtime) submitAvailability(
 			keyboard: keyboard,
 		}
 
-		err := runtime.editAvailabilityScreen(ctx, group, callback.Message.Message.ID, view)
+		err := runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
 		if err != nil {
 			runtime.logger.Warn("telegram availability result update failed", "group_id", group.GroupID)
 		}

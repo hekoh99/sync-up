@@ -89,13 +89,27 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 		text := message(group.Language, msgNoActiveInput)
 		if err == nil && runtime.inputs.Remove(key, state.FlowID) == nil {
 			text = message(group.Language, msgInputCancelled)
+			if state.Operation == flowConfirm {
+				text = message(group.Language, msgConfirmCancelled)
+			}
+		} else if err != nil && runtime.inputs.CancelOrphanedReplacement(key) {
+			text = message(group.Language, msgReplacementCancelled)
 		}
 		runtime.sendRequested(ctx, group, member.ChatID, text, nil)
 		return
 	}
 
 	if command == "resume" || command == "back" {
-		runtime.resumeAvailability(ctx, group, member, update.Message.From, command == "back")
+		key := InputKey{
+			GroupID: member.GroupID,
+			UserID:  member.UserID,
+		}
+		state, stateError := runtime.inputs.Get(key)
+		if stateError == nil && state.Operation == flowConfirm {
+			runtime.resumeConfirmation(ctx, group, member, command == "back")
+		} else {
+			runtime.resumeAvailability(ctx, group, member, update.Message.From, command == "back")
+		}
 		return
 	}
 
@@ -161,7 +175,7 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 	}
 
 	if len(parts) == 2 && parts[1] != "" &&
-		(parts[0] == flowRename || parts[0] == flowDelete || parts[0] == flowWithdraw) {
+		(parts[0] == flowRename || parts[0] == flowDelete || parts[0] == flowWithdraw || parts[0] == flowConfirm) {
 		response = runtime.beginInputFlow(ctx, group, member, &callback.From, parts[0], parts[1])
 		return
 	}
@@ -173,6 +187,11 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 
 	if len(parts) >= 4 && parts[0] == "a" {
 		response = runtime.handleAvailabilityCallback(ctx, group, member, callback, parts)
+		return
+	}
+
+	if len(parts) >= 4 && parts[0] == "c" {
+		response = runtime.handleConfirmationCallback(ctx, group, member, callback, parts)
 		return
 	}
 
@@ -255,17 +274,7 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 		return
 	}
 
-	err = retryRateLimit(ctx, func() error {
-		_, err := runtime.messenger.EditMessageText(ctx, &bot.EditMessageTextParams{
-			ChatID:    group.CurrentChatID,
-			MessageID: callback.Message.Message.ID,
-			Text:      screenText(view.text),
-			ReplyMarkup: &models.InlineKeyboardMarkup{
-				InlineKeyboard: view.keyboard,
-			},
-		})
-		return err
-	})
+	err = runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
 		runtime.logger.Warn("telegram screen update failed", "group_id", groupID)
 		if updated {
@@ -444,4 +453,29 @@ func (runtime *Runtime) handleSettings(
 	}
 
 	return renderSettings(group, setting), true, nil
+}
+
+func (runtime *Runtime) editScreen(ctx context.Context, group ChatGroup, messageID int, view screen) error {
+	if !validKeyboard(view.keyboard) {
+		return ErrInvalidInputState
+	}
+
+	keyboard := view.keyboard
+
+	if keyboard == nil {
+		keyboard = [][]models.InlineKeyboardButton{}
+	}
+
+	return retryRateLimit(ctx, func() error {
+		_, err := runtime.messenger.EditMessageText(ctx, &bot.EditMessageTextParams{
+			ChatID:    group.CurrentChatID,
+			MessageID: messageID,
+			Text:      screenText(view.text),
+			ReplyMarkup: &models.InlineKeyboardMarkup{
+				InlineKeyboard: keyboard,
+			},
+		})
+
+		return err
+	})
 }

@@ -708,7 +708,7 @@ Users can accurately view common availability calculated from actual persisted s
 
 ### Task 19. Session Confirmation
 
-**Status:** Pending.  
+**Status:** Implemented; real Telegram group verification pending.
 **Original task(s):** 23 (plus relevant portions of 06)
 
 **Implementation**
@@ -877,7 +877,7 @@ All essential functionality works together in the actual Telegram environment us
 - [x] Task 16. Availability Submission and Editing
 - [x] Task 17. Submitted Availability Viewing and Display Name Resolution
 - [x] Task 18. Common Availability Viewing
-- [ ] Task 19. Session Confirmation
+- [x] Task 19. Session Confirmation
 
 
 ### Phase 5. Reliability and Deployment

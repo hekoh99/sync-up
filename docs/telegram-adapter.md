@@ -162,8 +162,8 @@ The Bot does not automatically pin the main menu.
 | `/start` | Introduce SyncUp and display the main menu |
 | `/menu` | Display the current main menu |
 | `/cancel` | Cancel the user's active input flow |
-| `/resume` | Resume the user's availability editing flow |
-| `/back` | Return to the availability editing summary |
+| `/resume` | Resume the user's availability editing or confirmation flow |
+| `/back` | Return to the availability editing summary or confirmation range list |
 | `/language` | Configure the group's language |
 | `/notifications` | Configure the group's notification policy |
 
@@ -504,6 +504,11 @@ Submission or approval from every group member is not required.
 6. Execute the confirmation operation after explicit user approval.
 7. Display the operation result and apply the group's notification policy.
 
+When notifications are Off, update the requesting user's confirmation screen
+with the result without sending an automatic group announcement. Cancelling
+the confirmation process discards its input; it does not reverse a confirmed
+Session.
+
 The confirmation screen includes:
 
 - Session title.
@@ -580,6 +585,8 @@ Calling `/menu` does not cancel an active input flow.
 A user may resume an existing flow through its valid input screen.
 For availability editing, `/resume` restores the current screen and `/back`
 returns to the selection summary.
+For confirmation, `/resume` restores the current screen and `/back` returns to
+the common-range selection screen.
 
 Calling `/cancel` discards the user's active input state.
 

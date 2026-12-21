@@ -37,11 +37,17 @@ func formatLocalInstant(instant time.Time, location *time.Location) string {
 	return local.Format(layout)
 }
 
-func formatDuration(duration time.Duration) string {
-	hours := duration / time.Hour
-	duration %= time.Hour
-	minutes := duration / time.Minute
-	duration %= time.Minute
+func formatRangeDuration(start, end time.Time) string {
+	seconds := end.Unix() - start.Unix()
+	nanoseconds := end.Nanosecond() - start.Nanosecond()
+	if nanoseconds < 0 {
+		seconds--
+		nanoseconds += int(time.Second)
+	}
+
+	hours := seconds / 3600
+	minutes := seconds % 3600 / 60
+	remaining := time.Duration(seconds%60)*time.Second + time.Duration(nanoseconds)
 
 	var parts []string
 	if hours > 0 {
@@ -52,8 +58,8 @@ func formatDuration(duration time.Duration) string {
 		parts = append(parts, fmt.Sprintf("%dm", minutes))
 	}
 
-	if duration > 0 || len(parts) == 0 {
-		parts = append(parts, duration.String())
+	if remaining > 0 || len(parts) == 0 {
+		parts = append(parts, remaining.String())
 	}
 
 	return strings.Join(parts, " ")

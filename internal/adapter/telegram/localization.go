@@ -8,6 +8,23 @@ import (
 type messageKey string
 
 const (
+	msgConfirmStart                messageKey = "confirm_start"
+	msgConfirmRanges               messageKey = "confirm_ranges"
+	msgConfirmChooseRange          messageKey = "confirm_choose_range"
+	msgConfirmChooseWhole          messageKey = "confirm_choose_whole"
+	msgConfirmChoosePart           messageKey = "confirm_choose_part"
+	msgConfirmChooseStart          messageKey = "confirm_choose_start"
+	msgConfirmChooseEnd            messageKey = "confirm_choose_end"
+	msgConfirmReview               messageKey = "confirm_review"
+	msgConfirmWarning              messageKey = "confirm_warning"
+	msgConfirmApprove              messageKey = "confirm_approve"
+	msgConfirmOutdated             messageKey = "confirm_outdated"
+	msgConfirmCompleted            messageKey = "confirm_completed"
+	msgConfirmCompletedShort       messageKey = "confirm_completed_short"
+	msgConfirmResume               messageKey = "confirm_resume"
+	msgConfirmCancel               messageKey = "confirm_cancel"
+	msgConfirmCancelled            messageKey = "confirm_cancelled"
+	msgReplacementCancelled        messageKey = "replacement_cancelled"
 	msgViewSubmissions             messageKey = "view_submissions"
 	msgViewCommon                  messageKey = "view_common"
 	msgSubmissionsTitle            messageKey = "submissions_title"
@@ -122,6 +139,23 @@ const (
 // messageResources keeps translations independent from interaction logic.
 var messageResources = map[Language]map[messageKey]string{
 	LanguageEnglish: {
+		msgConfirmStart:                "Confirm session",
+		msgConfirmRanges:               "Choose a common availability range — %s",
+		msgConfirmChooseRange:          "Choose this range",
+		msgConfirmChooseWhole:          "Use entire range",
+		msgConfirmChoosePart:           "Choose part of range",
+		msgConfirmChooseStart:          "Choose a start time",
+		msgConfirmChooseEnd:            "Choose an end time",
+		msgConfirmReview:               "Confirm session — %s",
+		msgConfirmWarning:              "Confirmation is irreversible. The session can no longer be modified.",
+		msgConfirmApprove:              "Confirm session",
+		msgConfirmOutdated:             "Availability has changed or the start has passed. Review common availability and choose a future start.",
+		msgConfirmCompleted:            "Session confirmed: %s",
+		msgConfirmCompletedShort:       "Session confirmed.",
+		msgConfirmResume:               "Use /resume to reopen the confirmation process or /cancel to stop it.",
+		msgConfirmCancel:               "Cancel confirmation process",
+		msgConfirmCancelled:            "Confirmation process cancelled. No confirmation was submitted by this action.",
+		msgReplacementCancelled:        "Pending input cancelled.",
 		msgViewSubmissions:             "Submitted availability",
 		msgViewCommon:                  "Common availability",
 		msgSubmissionsTitle:            "Submitted availability — %s",
@@ -233,6 +267,23 @@ var messageResources = map[Language]map[messageKey]string{
 		msgSettingsSaved:               "Settings updated.",
 	},
 	LanguageKorean: {
+		msgConfirmStart:                "세션 확정",
+		msgConfirmRanges:               "공통 가능 시간 선택 — %s",
+		msgConfirmChooseRange:          "이 시간 선택",
+		msgConfirmChooseWhole:          "전체 시간 선택",
+		msgConfirmChoosePart:           "일부 시간 선택",
+		msgConfirmChooseStart:          "시작 시간 선택",
+		msgConfirmChooseEnd:            "종료 시간 선택",
+		msgConfirmReview:               "세션 확정 — %s",
+		msgConfirmWarning:              "확정은 되돌릴 수 없으며 이후 세션을 수정할 수 없습니다.",
+		msgConfirmApprove:              "세션 확정",
+		msgConfirmOutdated:             "가능 시간이 변경되었거나 시작 시간이 지났습니다. 공통 가능 시간을 다시 확인하고 미래의 시작 시간을 선택하세요.",
+		msgConfirmCompleted:            "세션 확정: %s",
+		msgConfirmCompletedShort:       "세션이 확정되었습니다.",
+		msgConfirmResume:               "/resume으로 확정 진행을 다시 열거나 /cancel로 진행을 중단하세요.",
+		msgConfirmCancel:               "확정 진행 취소",
+		msgConfirmCancelled:            "확정 진행을 취소했습니다. 이 동작으로 세션을 확정하지 않았습니다.",
+		msgReplacementCancelled:        "대기 중인 입력을 취소했습니다.",
 		msgViewSubmissions:             "제출된 가능 시간",
 		msgViewCommon:                  "공통 가능 시간",
 		msgSubmissionsTitle:            "제출된 가능 시간 — %s",

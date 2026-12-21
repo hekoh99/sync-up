@@ -144,7 +144,7 @@ func (runtime *Runtime) commonAvailability(
 		text += "\n\n" + message(group.Language, msgNoQualifyingCommon)
 	default:
 		current := pages[page]
-		duration := formatDuration(current.selected.End.Sub(current.selected.Start))
+		duration := formatRangeDuration(current.selected.Start, current.selected.End)
 		text += fmt.Sprintf("\n\n%d. %s", current.index+1,
 			message(group.Language, msgCommonDuration, duration))
 		text += "\nUTC: " + formatLocalRange(current.selected.Start, current.selected.End, time.UTC)
@@ -159,7 +159,16 @@ func (runtime *Runtime) commonAvailability(
 		}
 	}
 
-	return renderAvailabilityView(group, "common", sessionID, sessionPage, page, len(pages), text), nil
+	view := renderAvailabilityView(group, "common", sessionID, sessionPage, page, len(pages), text)
+	if len(common.Ranges) > 0 && details.Status == string(scheduling.SessionOpen) {
+		view.keyboard = append([][]models.InlineKeyboardButton{
+			{
+				button(message(group.Language, msgConfirmStart), "confirm:"+sessionID),
+			},
+		}, view.keyboard...)
+	}
+
+	return view, nil
 }
 
 func commonPages(common scheduling.CommonAvailabilityDTO) []commonPage {

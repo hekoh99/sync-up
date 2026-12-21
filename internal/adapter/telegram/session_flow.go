@@ -13,6 +13,7 @@ import (
 
 const (
 	flowAvailability = "availability"
+	flowConfirm      = "confirm"
 	flowCreate       = "create"
 	flowRename       = "rename"
 	flowDelete       = "delete"
@@ -174,6 +175,14 @@ func (runtime *Runtime) invalidateFailedFlow(key InputKey, state InputState, err
 }
 
 func sessionFlowError(language Language, err error) string {
+	if errors.Is(err, errConfirmationOutdated) {
+		return message(language, msgConfirmOutdated)
+	}
+
+	if errors.Is(err, errSessionNotAvailable) {
+		return message(language, msgSessionUnavailable)
+	}
+
 	if errors.Is(err, errNoAvailability) {
 		return message(language, msgNoAvailability)
 	}
