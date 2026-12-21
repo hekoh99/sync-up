@@ -336,10 +336,6 @@ func (runtime *Runtime) handleReplacement(
 			return message(group.Language, msgFlowUnavailable)
 		}
 
-		if pending.orphaned {
-			return message(group.Language, msgReplacementCancelled)
-		}
-
 		return message(group.Language, msgFlowKept)
 	}
 

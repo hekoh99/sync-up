@@ -92,8 +92,6 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 			if state.Operation == flowConfirm {
 				text = message(group.Language, msgConfirmCancelled)
 			}
-		} else if err != nil && runtime.inputs.CancelOrphanedReplacement(key) {
-			text = message(group.Language, msgReplacementCancelled)
 		}
 		runtime.sendRequested(ctx, group, member.ChatID, text, nil)
 		return

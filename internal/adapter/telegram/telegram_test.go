@@ -6162,8 +6162,6 @@ func TestConfirmationReviewPaginatesTimeZonesWithWarning(t *testing.T) {
 
 func TestConfirmationPreservesDeletionAndPendingReplacements(t *testing.T) {
 	manager := NewInputStateManager()
-	now := time.Now()
-	manager.now = func() time.Time { return now }
 
 	deleteKey := InputKey{
 		GroupID: "group",
@@ -6207,6 +6205,27 @@ func TestConfirmationPreservesDeletionAndPendingReplacements(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	validKey := InputKey{
+		GroupID: "group",
+		UserID:  "valid",
+	}
+	validState, err := manager.Start(validKey, InputState{
+		Operation: flowDelete,
+		SessionID: "session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := manager.SetReplacement(validKey, inputReplacement{
+		FlowID:          validState.FlowID,
+		PromptMessageID: 30,
+		Operation:       flowDelete,
+		SessionID:       "session",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	manager.InvalidateSessionOperations("group", "session", flowAvailability, flowRename, flowWithdraw, flowConfirm)
 	preserved, err := manager.Get(deleteKey)
 	if err != nil || preserved.FlowID != deleteState.FlowID || preserved.Operation != flowDelete {
@@ -6221,34 +6240,20 @@ func TestConfirmationPreservesDeletionAndPendingReplacements(t *testing.T) {
 		t.Fatal("invalid availability input was retained")
 	}
 
-	_, err = manager.Start(editKey, InputState{
-		Operation: flowCreate,
-	})
-	if !errors.Is(err, ErrInputAlreadyActive) {
-		t.Fatal("a new flow silently discarded the pending deletion")
+	if _, err := manager.GetReplacementForAction(editKey, editState.FlowID, 20); !errors.Is(err, ErrInputOutdated) {
+		t.Fatal("pending deletion outlived the invalidated editor")
 	}
 
-	pending, err := manager.GetReplacementForAction(editKey, editState.FlowID, 20)
-	if err != nil || !pending.orphaned || pending.Operation != flowDelete {
-		t.Fatal("valid pending deletion was lost")
-	}
-
-	now = now.Add(inputStateTimeout - time.Second)
-	if _, err := manager.GetReplacementForAction(editKey, editState.FlowID, 20); err != nil {
-		t.Fatal("valid pending deletion did not count activity")
-	}
-
-	now = now.Add(2 * time.Second)
-	newState, err := manager.ConfirmReplacement(editKey, editState.FlowID, 20, InputState{
+	newState, err := manager.ConfirmReplacement(validKey, validState.FlowID, 30, InputState{
 		Operation: flowDelete,
 		SessionID: "session",
 	})
-	if err != nil || newState.Operation != flowDelete || newState.FlowID == editState.FlowID {
-		t.Fatal("pending deletion could not be started after the original input was invalidated")
+	if err != nil || newState.Operation != flowDelete || newState.FlowID == validState.FlowID {
+		t.Fatal("valid pending replacement of a valid deletion flow was lost")
 	}
 }
 
-func TestConfirmationPendingDeletionRemainsActionable(t *testing.T) {
+func TestConfirmationDiscardsPendingDeletionWithInvalidEditor(t *testing.T) {
 	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
 	start := time.Now().Add(24 * time.Hour)
 	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
@@ -6291,16 +6296,10 @@ func TestConfirmationPendingDeletionRemainsActionable(t *testing.T) {
 	callback.CallbackQuery.Data = "flow:replace_yes:" + original.FlowID
 	callback.CallbackQuery.Message.Message.ID = int(pendingID)
 	runtime.handleUpdate(context.Background(), key.GroupID, callback)
-	active, err := runtime.inputs.Get(key)
-	if err != nil || active.Operation != flowDelete || active.SessionID != "session" {
-		t.Fatal("pending deletion could not continue after session confirmation")
-	}
-
-	callback.CallbackQuery.Data = "flow:delete:" + active.FlowID
-	callback.CallbackQuery.Message.Message.ID = int(active.PromptMessageID)
-	runtime.handleUpdate(context.Background(), key.GroupID, callback)
-	if repository.session != nil {
-		t.Fatal("preserved deletion could not delete the confirmed session")
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) ||
+		messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) ||
+		repository.session.Status() != scheduling.SessionConfirmed {
+		t.Fatal("pending deletion remained actionable after its editor was invalidated")
 	}
 }
 
@@ -6369,10 +6368,8 @@ func TestConfirmationResultUsesPersistedSession(t *testing.T) {
 	}
 }
 
-func TestConfirmationPendingReplacementExpiryAndCancellation(t *testing.T) {
+func TestConfirmationDiscardedReplacementCannotBeConfirmed(t *testing.T) {
 	manager := NewInputStateManager()
-	now := time.Now()
-	manager.now = func() time.Time { return now }
 	key := InputKey{
 		GroupID: "group",
 		UserID:  "user",
@@ -6395,17 +6392,19 @@ func TestConfirmationPendingReplacementExpiryAndCancellation(t *testing.T) {
 	}
 
 	manager.InvalidateSessionOperations("group", "session", flowRename, flowConfirm, flowAvailability, flowWithdraw)
-	now = now.Add(inputStateTimeout)
 	if _, err := manager.GetReplacementForAction(key, state.FlowID, 5); !errors.Is(err, ErrInputOutdated) {
-		t.Fatal("expired pending replacement remained actionable")
+		t.Fatal("discarded pending replacement remained actionable")
 	}
 
-	if manager.CancelOrphanedReplacement(key) {
-		t.Fatal("expired pending replacement was reported as active")
+	if _, err := manager.ConfirmReplacement(key, state.FlowID, 5, InputState{
+		Operation: flowDelete,
+		SessionID: "session",
+	}); !errors.Is(err, ErrInputOutdated) {
+		t.Fatal("discarded pending replacement could still be confirmed")
 	}
 
 	if _, err := manager.Start(key, InputState{Operation: flowCreate}); err != nil {
-		t.Fatal("expired pending replacement blocked a new flow")
+		t.Fatal("discarded pending replacement blocked a new flow")
 	}
 }
 
@@ -6524,7 +6523,6 @@ func TestPendingDeletionIsRemovedWhenSessionIsDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	manager.InvalidateSessionOperations("group", "session", flowAvailability)
 	manager.InvalidateSession("group", "session")
 	if manager.HasReplacement(key, state.FlowID) {
 		t.Fatal("deletion retained a pending replacement for the deleted session")

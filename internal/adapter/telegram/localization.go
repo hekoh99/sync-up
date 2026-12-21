@@ -24,7 +24,6 @@ const (
 	msgConfirmResume               messageKey = "confirm_resume"
 	msgConfirmCancel               messageKey = "confirm_cancel"
 	msgConfirmCancelled            messageKey = "confirm_cancelled"
-	msgReplacementCancelled        messageKey = "replacement_cancelled"
 	msgViewSubmissions             messageKey = "view_submissions"
 	msgViewCommon                  messageKey = "view_common"
 	msgSubmissionsTitle            messageKey = "submissions_title"
@@ -155,7 +154,6 @@ var messageResources = map[Language]map[messageKey]string{
 		msgConfirmResume:               "Use /resume to reopen the confirmation process or /cancel to stop it.",
 		msgConfirmCancel:               "Cancel confirmation process",
 		msgConfirmCancelled:            "Confirmation process cancelled. No confirmation was submitted by this action.",
-		msgReplacementCancelled:        "Pending input cancelled.",
 		msgViewSubmissions:             "Submitted availability",
 		msgViewCommon:                  "Common availability",
 		msgSubmissionsTitle:            "Submitted availability — %s",
@@ -283,7 +281,6 @@ var messageResources = map[Language]map[messageKey]string{
 		msgConfirmResume:               "/resume으로 확정 진행을 다시 열거나 /cancel로 진행을 중단하세요.",
 		msgConfirmCancel:               "확정 진행 취소",
 		msgConfirmCancelled:            "확정 진행을 취소했습니다. 이 동작으로 세션을 확정하지 않았습니다.",
-		msgReplacementCancelled:        "대기 중인 입력을 취소했습니다.",
 		msgViewSubmissions:             "제출된 가능 시간",
 		msgViewCommon:                  "공통 가능 시간",
 		msgSubmissionsTitle:            "제출된 가능 시간 — %s",
