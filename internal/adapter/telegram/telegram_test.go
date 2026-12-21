@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -2659,7 +2660,7 @@ func TestConfirmedDetailUsesTruthfulTimezoneFallback(t *testing.T) {
 	}
 	view := renderSessionDetail(ChatGroup{}, details, 0, 0)
 
-	if !strings.Contains(view.text, "UTC: 2030-01-10 12:00 UTC") || strings.Contains(view.text, "Invalid/Zone:") {
+	if !strings.Contains(view.text, "UTC: 2030-01-10 12:00 +00:00") || strings.Contains(view.text, "Invalid/Zone:") {
 		t.Fatalf("time zone fallback = %q", view.text)
 	}
 	if strings.Contains(view.text, "telegram:20") {
@@ -5148,5 +5149,509 @@ func TestAvailabilityElapsedSlotRefreshesWithoutChangingSelection(t *testing.T) 
 	snapshot, err = runtime.availabilitySnapshot(key, state.FlowID)
 	if err != nil || len(snapshot.ranges) != 2 || !snapshot.ranges[0].Start().Equal(pastStart) {
 		t.Fatal("future slot selection changed the existing past range")
+	}
+}
+
+func TestDisplayNamesCacheAndLookupFailures(t *testing.T) {
+	member := testMember(models.ChatMemberTypeMember, false)
+	member.Member.User = &models.User{
+		ID:        20,
+		FirstName: "Ada",
+		LastName:  "Lovelace",
+		Username:  "ada",
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			20: member,
+		},
+		errors: map[int64]error{
+			21: errors.New("not available"),
+		},
+	}
+	cache := newDisplayNameCache(lookup)
+	now := time.Now()
+	cache.now = func() time.Time { return now }
+	group := ChatGroup{
+		GroupID:       "telegram:-10",
+		CurrentChatID: -10,
+	}
+
+	name := cache.resolve(context.Background(), group, "telegram:20")
+	if name != "Ada Lovelace (@ada)" || len(lookup.calls) != 1 {
+		t.Fatalf("display name = %q, lookups = %d", name, len(lookup.calls))
+	}
+
+	member.Member.User.FirstName = "Updated"
+	if cache.resolve(context.Background(), group, "telegram:20") != name || len(lookup.calls) != 1 {
+		t.Fatal("cached display name was not reused")
+	}
+
+	now = now.Add(displayNameLifetime)
+	if cache.resolve(context.Background(), group, "telegram:20") != "Updated Lovelace (@ada)" || len(lookup.calls) != 2 {
+		t.Fatal("expired display name was not refreshed")
+	}
+
+	if cache.resolve(context.Background(), group, "telegram:21") != "telegram:21" {
+		t.Fatal("failed lookup did not use the identifier")
+	}
+
+	callsAfterFailure := len(lookup.calls)
+	if cache.resolve(context.Background(), group, "telegram:21") != "telegram:21" ||
+		len(lookup.calls) != callsAfterFailure {
+		t.Fatal("a failed lookup was retried before its short cache lifetime elapsed")
+	}
+
+	now = now.Add(displayNameFailureLifetime)
+	cache.pruneExpired()
+	if len(cache.entries) != 1 {
+		t.Fatal("expired fallback was not removed while the successful entry remained")
+	}
+
+	delete(lookup.errors, 21)
+	lookup.members[21] = testMember(models.ChatMemberTypeMember, false)
+	lookup.members[21].Member.User = &models.User{
+		ID:        21,
+		FirstName: "Recovered",
+	}
+	if cache.resolve(context.Background(), group, "telegram:21") != "Recovered" {
+		t.Fatal("lookup did not recover after the fallback expired")
+	}
+
+	now = now.Add(displayNameLifetime)
+	cache.pruneExpired()
+	if len(cache.entries) != 0 {
+		t.Fatal("expired display names remained in the cache")
+	}
+
+	if cache.resolve(context.Background(), group, "other:20") != "other:20" {
+		t.Fatal("non-Telegram identifier was used as a Telegram user")
+	}
+}
+
+func TestSubmittedAvailabilityViewing(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	lookup := runtime.authorizer.members.(*testMemberLookup)
+	lookup.members[20].Member.User = &models.User{
+		ID:        20,
+		FirstName: "Ada",
+	}
+	lookup.errors = map[int64]error{
+		21: errors.New("former member unavailable"),
+	}
+	runtime.displayNames = newDisplayNameCache(lookup)
+
+	futureStart := time.Date(2030, time.January, 2, 0, 15, 1, 123000000, time.UTC)
+	future, err := scheduling.NewTimeRange(futureStart, futureStart.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	past, err := scheduling.NewTimeRange(time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	futureAvailability, err := scheduling.NewAvailability([]scheduling.TimeRange{future})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pastAvailability, err := scheduling.NewAvailability([]scheduling.TimeRange{past})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability(key.UserID, "Asia/Seoul", futureAvailability); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability("telegram:21", "UTC", pastAvailability); err != nil {
+		t.Fatal(err)
+	}
+
+	callback.CallbackQuery.Data = "sub:session:-1:0"
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	if len(messenger.edits) != 1 {
+		t.Fatal("submission callback did not show a screen")
+	}
+
+	text := messenger.edits[0].Text
+	if !strings.Contains(text, "Ada — Asia/Seoul") ||
+		!strings.Contains(text, "2030-01-02 09:15:01.123 +09:00") {
+		t.Fatalf("submission view = %q", text)
+	}
+
+	callback.CallbackQuery.Data = "sub:session:-1:1"
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	text = messenger.edits[1].Text
+	if !strings.Contains(text, "telegram:21 — UTC") ||
+		!strings.Contains(text, message(LanguageEnglish, msgNoFutureSubmission)) {
+		t.Fatalf("past-only submission view = %q", text)
+	}
+
+	if strings.Contains(text, past.Start().UTC().Format("2006-01-02 15:04")) {
+		t.Fatal("past range was displayed")
+	}
+
+	if err := repository.session.SubmitAvailability("telegram:21", "UTC", futureAvailability); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.Confirm(future, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	if len(messenger.edits) != 3 || !strings.Contains(messenger.edits[2].Text, "telegram:21") {
+		t.Fatal("historical submitters could not be viewed after confirmation")
+	}
+}
+
+func TestCommonAvailabilityViewPolicies(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	group := ChatGroup{
+		GroupID:       key.GroupID,
+		CurrentChatID: -10,
+		Language:      LanguageEnglish,
+	}
+	ctx := context.Background()
+
+	view, err := runtime.commonAvailability(ctx, group, "session", -1, 0)
+	if err != nil || !strings.Contains(view.text, message(LanguageEnglish, msgNoSubmissions)) {
+		t.Fatal("missing submissions were not distinguished")
+	}
+
+	start := time.Date(2030, time.January, 1, 23, 45, 0, 0, time.UTC)
+	short, err := scheduling.NewTimeRange(start, start.Add(20*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	shortSelection, err := scheduling.NewAvailability([]scheduling.TimeRange{short})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability("telegram:20", "UTC", shortSelection); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err = runtime.commonAvailability(ctx, group, "session", -1, 0)
+	if err != nil || !strings.Contains(view.text, message(LanguageEnglish, msgNoQualifyingCommon)) {
+		t.Fatal("sub-30-minute common availability was not distinguished")
+	}
+
+	long, err := scheduling.NewTimeRange(start, start.Add(45*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	longSelection, err := scheduling.NewAvailability([]scheduling.TimeRange{long})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability("telegram:20", "UTC", longSelection); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.session.SubmitAvailability("telegram:21", "Asia/Seoul", longSelection); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err = runtime.commonAvailability(ctx, group, "session", -1, 0)
+	if err != nil || !strings.Contains(view.text, "Submissions included: 2") ||
+		!strings.Contains(view.text, "45m") ||
+		!strings.Contains(view.text, "2030-01-01 23:45 +00:00") ||
+		!strings.Contains(view.text, "2030-01-02 08:45 +09:00") {
+		t.Fatalf("common availability = %q, %v", view.text, err)
+	}
+
+	callback.CallbackQuery.Data = "common:session:-1:0"
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	if len(messenger.edits) != 1 || !strings.Contains(messenger.edits[0].Text, "Submissions included: 2") {
+		t.Fatal("common availability callback did not render the result")
+	}
+
+	other, err := scheduling.NewTimeRange(start.Add(3*time.Hour), start.Add(4*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	otherSelection, err := scheduling.NewAvailability([]scheduling.TimeRange{other})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability("telegram:21", "Asia/Seoul", otherSelection); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err = runtime.commonAvailability(ctx, group, "session", -1, 0)
+	if err != nil || !strings.Contains(view.text, message(LanguageEnglish, msgNoCommon)) {
+		t.Fatal("non-overlapping submissions were not distinguished")
+	}
+}
+
+func TestAvailabilityViewPaginationAndOffsets(t *testing.T) {
+	text := strings.Repeat("가능 시간 2030-01-01 00:00 +00:00\n", 400)
+	pages := textPages(text)
+	if len(pages) < 2 || strings.Join(pages, "") != text {
+		t.Fatal("pagination lost content")
+	}
+
+	for _, page := range pages {
+		if len(page) > 3200 || !utf8.ValidString(page) {
+			t.Fatal("pagination created an invalid message")
+		}
+	}
+
+	view := renderAvailabilityView(ChatGroup{}, "sub", "session", 2, 1, len(pages), pages[1])
+	if !validKeyboard(view.keyboard) || view.text != pages[1] {
+		t.Fatal("pagination did not render a valid requested page")
+	}
+
+	location, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Date(2030, time.November, 3, 5, 30, 0, 0, time.UTC)
+	formatted := formatLocalRange(start, start.Add(time.Hour), location)
+	if !strings.Contains(formatted, "01:30 -04:00") || !strings.Contains(formatted, "01:30 -05:00") {
+		t.Fatalf("repeated local times lack distinct offsets: %s", formatted)
+	}
+}
+
+func TestAvailabilityViewAuthorizationIgnoresCachedNames(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	lookup := runtime.authorizer.members.(*testMemberLookup)
+	lookup.members[20].Member.User = &models.User{
+		ID:        20,
+		FirstName: "Member",
+	}
+	runtime.displayNames = newDisplayNameCache(lookup)
+
+	start := time.Now().Add(time.Hour)
+	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	callback.CallbackQuery.Data = "sub:session:-1:0"
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	if len(messenger.edits) != 1 {
+		t.Fatal("authorized user could not view submissions")
+	}
+
+	lookup.members[20] = testMember(models.ChatMemberTypeLeft, false)
+	callback.CallbackQuery.Data = "common:session:-1:0"
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	if len(messenger.edits) != 1 ||
+		messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgMembershipRequired) {
+		t.Fatal("cached display name bypassed current membership authorization")
+	}
+}
+
+func TestAvailabilityViewsConcealInaccessibleSessions(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	other, err := scheduling.NewSession("other", "telegram:-99", "Private", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, kind := range []string{"sub", "common"} {
+		repository.session = other
+		callback.CallbackQuery.Data = kind + ":other:-1:0"
+		runtime.handleUpdate(context.Background(), key.GroupID, callback)
+		inaccessible := messenger.callbacks[len(messenger.callbacks)-1].Text
+
+		callback.CallbackQuery.Data = kind + ":missing:-1:0"
+		runtime.handleUpdate(context.Background(), key.GroupID, callback)
+		missing := messenger.callbacks[len(messenger.callbacks)-1].Text
+		if inaccessible != missing || missing != message(LanguageEnglish, msgSessionUnavailable) {
+			t.Fatal("view disclosed whether a session exists in another group")
+		}
+	}
+}
+
+func TestSubmittedAvailabilityResolvesOnlyDisplayedSubmitter(t *testing.T) {
+	runtime, repository, _, key, _ := availabilityTestRuntime(t)
+	lookup := runtime.authorizer.members.(*testMemberLookup)
+	runtime.displayNames = newDisplayNameCache(lookup)
+	group := ChatGroup{
+		GroupID:       key.GroupID,
+		CurrentChatID: -10,
+		Language:      LanguageEnglish,
+	}
+
+	start := time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)
+	var ranges []scheduling.TimeRange
+	for index := 0; index < 8; index++ {
+		begin := start.Add(time.Duration(index) * time.Hour)
+		selected, err := scheduling.NewTimeRange(begin, begin.Add(30*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ranges = append(ranges, selected)
+	}
+
+	selection, err := scheduling.NewAvailability(ranges)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for identifier := int64(100); identifier < 120; identifier++ {
+		userID := "telegram:" + strconv.FormatInt(identifier, 10)
+		if err := repository.session.SubmitAvailability(userID, "UTC", selection); err != nil {
+			t.Fatal(err)
+		}
+
+		member := testMember(models.ChatMemberTypeMember, false)
+		member.Member.User = &models.User{
+			ID:        identifier,
+			FirstName: "User" + strconv.FormatInt(identifier, 10),
+		}
+		lookup.members[identifier] = member
+	}
+
+	first, err := runtime.submittedAvailability(context.Background(), group, "session", -1, 0)
+	if err != nil || len(lookup.calls) != 1 || !strings.Contains(first.text, "User100 — UTC") {
+		t.Fatal("first page looked up more than its displayed submitter")
+	}
+
+	second, err := runtime.submittedAvailability(context.Background(), group, "session", -1, 1)
+	if err != nil || len(lookup.calls) != 1 || !strings.Contains(second.text, "User100 — UTC") ||
+		!strings.Contains(second.text, "2030-01-01 06:00 +00:00") {
+		t.Fatal("continuation page lost its submitter or re-queried the name")
+	}
+
+	third, err := runtime.submittedAvailability(context.Background(), group, "session", -1, 2)
+	if err != nil || len(lookup.calls) != 2 || !strings.Contains(third.text, "User101 — UTC") {
+		t.Fatal("next submitter was not resolved only when its page was requested")
+	}
+}
+
+func TestCommonAvailabilityPaginationKeepsRangeContext(t *testing.T) {
+	runtime, repository, _, key, _ := availabilityTestRuntime(t)
+	group := ChatGroup{
+		GroupID:       key.GroupID,
+		CurrentChatID: -10,
+		Language:      LanguageEnglish,
+	}
+	start := time.Date(2030, time.January, 1, 23, 0, 0, 0, time.UTC)
+	selected, err := scheduling.NewTimeRange(start, start.Add(90*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selection, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	zones := []string{
+		"America/Chicago",
+		"America/Los_Angeles",
+		"America/New_York",
+		"Asia/Kolkata",
+		"Asia/Seoul",
+		"Asia/Tokyo",
+		"Australia/Sydney",
+		"Europe/London",
+	}
+	for index, zone := range zones {
+		userID := "telegram:" + strconv.Itoa(index+100)
+		if err := repository.session.SubmitAvailability(userID, zone, selection); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	first, err := runtime.commonAvailability(context.Background(), group, "session", -1, 0)
+	if err != nil || !strings.Contains(first.text, "Duration: 1h 30m") ||
+		!strings.Contains(first.text, "2030-01-01 23:00 +00:00") {
+		t.Fatal("first common page omitted its range context")
+	}
+
+	second, err := runtime.commonAvailability(context.Background(), group, "session", -1, 1)
+	if err != nil || !strings.Contains(second.text, "Duration: 1h 30m") ||
+		!strings.Contains(second.text, "2030-01-01 23:00 +00:00") ||
+		!strings.Contains(second.text, "Europe/London") {
+		t.Fatal("continued time zones lost the common range context")
+	}
+
+	if !validKeyboard(first.keyboard) || !validKeyboard(second.keyboard) {
+		t.Fatal("common availability navigation has invalid callbacks")
+	}
+}
+
+func TestTimePresentationKeepsPrecisionAndReadableDurations(t *testing.T) {
+	instant := time.Date(2030, time.January, 1, 12, 30, 0, 0, time.UTC)
+	if formatLocalInstant(instant, time.UTC) != "2030-01-01 12:30 +00:00" {
+		t.Fatal("minute-aligned time included unnecessary seconds")
+	}
+
+	precise := instant.Add(1500 * time.Millisecond)
+	if formatLocalInstant(precise, time.UTC) != "2030-01-01 12:30:01.5 +00:00" {
+		t.Fatal("sub-minute precision was lost")
+	}
+
+	location := time.FixedZone("historic", 9*60+21)
+	if !strings.HasSuffix(formatLocalInstant(instant, location), "+00:09:21") {
+		t.Fatal("historical offset seconds were omitted")
+	}
+
+	if formatDuration(90*time.Minute) != "1h 30m" || formatDuration(45*time.Minute) != "45m" ||
+		formatDuration(time.Minute+1500*time.Millisecond) != "1m 1.5s" {
+		t.Fatal("duration formatting was not readable or lost precision")
+	}
+}
+
+func TestDisplayNameCleanupExpiresIdleEntriesAndStops(t *testing.T) {
+	cache := newDisplayNameCache(nil)
+	cache.entries[displayNameKey{
+		groupID: "group",
+		userID:  "telegram:20",
+	}] = displayNameEntry{
+		name:    "Expired",
+		expires: time.Now().Add(-time.Minute),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cache.runCleanup(ctx, time.Millisecond)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for {
+		cache.mutex.Lock()
+		remaining := len(cache.entries)
+		cache.mutex.Unlock()
+		if remaining == 0 {
+			break
+		}
+
+		select {
+		case <-deadline.C:
+			t.Fatal("idle expired cache entry was not removed")
+		case <-time.After(time.Millisecond):
+		}
 	}
 }

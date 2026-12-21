@@ -891,11 +891,7 @@ func textAvailabilityAcknowledgement(language Language, replaced bool) string {
 }
 
 func formatAvailabilityRanges(zone string, ranges []scheduling.TimeRangeDTO) string {
-	location, err := time.LoadLocation(zone)
-	if err != nil {
-		location = time.UTC
-		zone = "UTC"
-	}
+	location, zone := displayLocation(zone)
 
 	text := "\n" + zone
 	now := time.Now()
@@ -910,9 +906,7 @@ func formatAvailabilityRanges(zone string, ranges []scheduling.TimeRangeDTO) str
 			start = now
 		}
 
-		start = start.In(location)
-		end := selected.End.In(location)
-		text += fmt.Sprintf("\n%s – %s", start.Format("2006-01-02 15:04 -0700"), end.Format("2006-01-02 15:04 -0700"))
+		text += "\n" + formatLocalRange(start, selected.End, location)
 	}
 
 	return text

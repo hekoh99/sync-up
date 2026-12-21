@@ -366,6 +366,17 @@ func (s *Service) GetCommonAvailability(
 	}
 
 	common := session.CommonAvailability(s.now())
+	zones := make(map[string]struct{})
+	for _, submission := range session.Submissions() {
+		zones[submission.TimeZone()] = struct{}{}
+	}
+
+	timeZones := make([]string, 0, len(zones))
+	for zone := range zones {
+		timeZones = append(timeZones, zone)
+	}
+	sort.Strings(timeZones)
+
 	ranges := common.Ranges()
 	filtered := make([]TimeRangeDTO, 0, len(ranges))
 
@@ -377,6 +388,7 @@ func (s *Service) GetCommonAvailability(
 
 	return CommonAvailabilityDTO{
 		SubmissionCount:       session.SubmissionCount(),
+		TimeZones:             timeZones,
 		HasCommonAvailability: !common.IsEmpty(),
 		Ranges:                filtered,
 	}, nil

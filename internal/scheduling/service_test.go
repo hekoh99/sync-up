@@ -723,7 +723,8 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 	}
 
 	common, err = service.GetCommonAvailability(ctx, "id", "group", nil)
-	if err != nil || common.SubmissionCount != 1 || !common.HasCommonAvailability || len(common.Ranges) != 1 || !common.Ranges[0].Start.Equal(oneHour.Start()) {
+	if err != nil || common.SubmissionCount != 1 || !common.HasCommonAvailability || len(common.Ranges) != 1 ||
+		!common.Ranges[0].Start.Equal(oneHour.Start()) || len(common.TimeZones) != 1 || common.TimeZones[0] != "UTC" {
 		t.Fatalf("default minimum: %+v, %v", common, err)
 	}
 
@@ -743,12 +744,13 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 
 	requireErrorKind(t, err, InvalidInput)
 	pastOnly, _ := NewAvailability([]TimeRange{past})
-	if _, err := service.SubmitAvailability(ctx, "id", "group", "b", "UTC", pastOnly); err != nil {
+	if _, err := service.SubmitAvailability(ctx, "id", "group", "b", "Asia/Seoul", pastOnly); err != nil {
 		t.Fatal(err)
 	}
 
 	common, err = service.GetCommonAvailability(ctx, "id", "group", &zero)
-	if err != nil || common.SubmissionCount != 2 || common.HasCommonAvailability || len(common.Ranges) != 0 {
+	if err != nil || common.SubmissionCount != 2 || common.HasCommonAvailability || len(common.Ranges) != 0 ||
+		len(common.TimeZones) != 2 || common.TimeZones[0] != "Asia/Seoul" || common.TimeZones[1] != "UTC" {
 		t.Fatalf("past-only submission: %+v, %v", common, err)
 	}
 

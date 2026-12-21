@@ -40,20 +40,21 @@ type updateSource interface {
 
 // Runtime receives ordered updates and dispatches group work.
 type Runtime struct {
-	chats       ChatRepository
-	authorizer  *authorizer
-	inputs      *InputStateManager
-	scheduling  *scheduling.Service
-	messenger   telegramMessenger
-	poller      updateSource
-	logger      *slog.Logger
-	recovery    *groupRecovery
-	updateMutex sync.Mutex
-	lastUpdate  map[string]int64
-	startedAt   time.Time
-	getMe       func(context.Context) (*models.BotFullInfo, error)
-	usernames   []string
-	timeZones   *timezone.Searcher
+	chats        ChatRepository
+	authorizer   *authorizer
+	inputs       *InputStateManager
+	scheduling   *scheduling.Service
+	messenger    telegramMessenger
+	poller       updateSource
+	logger       *slog.Logger
+	recovery     *groupRecovery
+	updateMutex  sync.Mutex
+	lastUpdate   map[string]int64
+	startedAt    time.Time
+	getMe        func(context.Context) (*models.BotFullInfo, error)
+	usernames    []string
+	timeZones    *timezone.Searcher
+	displayNames *displayNameCache
 }
 
 // NewRuntime prepares the bot. The database and its repositories
@@ -89,13 +90,14 @@ func NewRuntime(
 			members: messenger,
 			botID:   messenger.ID(),
 		},
-		inputs:     NewInputStateManager(),
-		scheduling: service,
-		messenger:  messenger,
-		getMe:      messenger.GetMe,
-		timeZones:  timeZones,
-		poller:     &updatePoller{client: client, endpoint: "https://api.telegram.org/bot" + token + "/getUpdates"},
-		logger:     logger,
+		inputs:       NewInputStateManager(),
+		scheduling:   service,
+		messenger:    messenger,
+		getMe:        messenger.GetMe,
+		timeZones:    timeZones,
+		displayNames: newDisplayNameCache(messenger),
+		poller:       &updatePoller{client: client, endpoint: "https://api.telegram.org/bot" + token + "/getUpdates"},
+		logger:       logger,
 	}, nil
 }
 
@@ -109,6 +111,20 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 	}
 
 	runtime.usernames = append([]string{identity.Username}, identity.ActiveUsernames...)
+
+	if runtime.displayNames != nil {
+		cleanupContext, cancelCleanup := context.WithCancel(context.Background())
+		cleanupDone := make(chan struct{})
+		go func() {
+			defer close(cleanupDone)
+			runtime.displayNames.runCleanup(cleanupContext, displayNameCleanupInterval)
+		}()
+
+		defer func() {
+			cancelCleanup()
+			<-cleanupDone
+		}()
+	}
 
 	executor := newUpdateExecutor(defaultWorkers, defaultQueueCapacity, defaultRecentUpdates, runtime.handleUpdate)
 	runtime.startedAt = time.Now()

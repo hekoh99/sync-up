@@ -217,6 +217,22 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 		} else {
 			err = errInvalidCallback
 		}
+	case len(parts) == 4 && (parts[0] == "sub" || parts[0] == "common"):
+		var sessionPage int
+		var page int
+
+		sessionPage, err = strconv.Atoi(parts[2])
+		if err == nil {
+			page, err = strconv.Atoi(parts[3])
+		}
+
+		if err != nil || sessionPage < -1 || page < 0 || parts[1] == "" {
+			err = errInvalidCallback
+		} else if parts[0] == "sub" {
+			view, err = runtime.submittedAvailability(ctx, group, parts[1], sessionPage, page)
+		} else {
+			view, err = runtime.commonAvailability(ctx, group, parts[1], sessionPage, page)
+		}
 	default:
 		err = errInvalidCallback
 	}
@@ -326,18 +342,31 @@ func (runtime *Runtime) sessionDetail(
 	page int,
 	detailPage int,
 ) (screen, error) {
+	details, err := runtime.visibleSession(ctx, group, sessionID)
+	if err != nil {
+		return screen{}, err
+	}
+
+	return renderSessionDetail(group, details, page, detailPage), nil
+}
+
+func (runtime *Runtime) visibleSession(
+	ctx context.Context,
+	group ChatGroup,
+	sessionID string,
+) (scheduling.SessionDetailsDTO, error) {
 	details, err := runtime.scheduling.GetSession(ctx, sessionID, group.GroupID)
 	if err != nil {
 		var classified *scheduling.Error
 		if errors.As(err, &classified) &&
 			(classified.Kind == scheduling.NotFound || classified.Kind == scheduling.Forbidden) {
-			return screen{}, errSessionNotAvailable
+			return scheduling.SessionDetailsDTO{}, errSessionNotAvailable
 		}
 
-		return screen{}, err
+		return scheduling.SessionDetailsDTO{}, err
 	}
 
-	return renderSessionDetail(group, details, page, detailPage), nil
+	return details, nil
 }
 
 func (runtime *Runtime) handlePrivateCommand(ctx context.Context, chatID int64) {

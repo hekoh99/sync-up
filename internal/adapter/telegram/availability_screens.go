@@ -136,11 +136,7 @@ func renderAvailability(group ChatGroup, flowID string, snapshot availabilitySna
 			}
 
 			endUTC := selected.End()
-			localStart := startUTC.In(location)
-			localEnd := endUTC.In(location)
-
-			view.text += fmt.Sprintf("\n%d. %s – %s", position+1,
-				localStart.Format("2006-01-02 15:04 -0700"), localEnd.Format("2006-01-02 15:04 -0700"))
+			view.text += fmt.Sprintf("\n%d. %s", position+1, formatLocalRange(startUTC, endUTC, location))
 
 			view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
 				button(message(group.Language, msgAvailabilityRemove, position+1), callback("remove", strconv.Itoa(index))),

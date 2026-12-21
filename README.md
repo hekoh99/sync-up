@@ -70,6 +70,7 @@ input. Administrators can use `/language` and `/notifications` to change group
 settings. Members can create Sessions, rename Open Sessions, delete Open
 or Confirmed Sessions, and submit, edit, or withdraw availability. Availability
 editing supports `/resume` and `/back`; unsubmitted edits remain in memory.
+Session details also provide submitted and common availability views.
 It does reconcile existing Open Session submissions against current Telegram
 membership at startup and after administrator access is restored. Observed
 member departures can also remove Open Session submissions. Real Telegram

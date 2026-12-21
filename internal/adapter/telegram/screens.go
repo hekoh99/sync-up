@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/go-telegram/bot/models"
@@ -221,37 +220,17 @@ func renderSessionDetail(
 		}
 
 		for _, zone := range names {
-			location, err := time.LoadLocation(zone)
-			displayZone := zone
-			if err != nil {
-				location = time.UTC
-				displayZone = "UTC"
-			}
-
-			start := details.ConfirmedTime.Start.In(location)
-			end := details.ConfirmedTime.End.In(location)
-
-			view.text += fmt.Sprintf("\n%s: %s – %s", displayZone,
-				start.Format("2006-01-02 15:04 MST"),
-				end.Format("2006-01-02 15:04 MST"))
+			location, displayZone := displayLocation(zone)
+			view.text += "\n" + displayZone + ": " + formatLocalRange(
+				details.ConfirmedTime.Start,
+				details.ConfirmedTime.End,
+				location,
+			)
 		}
 
 	}
 
-	var pages []string
-
-	for len(view.text) > 3500 {
-		end := 3500
-
-		for !utf8.ValidString(view.text[:end]) {
-			end--
-		}
-
-		pages = append(pages, view.text[:end])
-		view.text = view.text[end:]
-	}
-
-	pages = append(pages, view.text)
+	pages := textPages(view.text)
 
 	if detailPage >= len(pages) {
 		detailPage = len(pages) - 1
@@ -280,6 +259,9 @@ func renderSessionDetail(
 			button(message(group.Language, msgEditAvailability), "availability:"+details.SessionID),
 		})
 		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+			button(message(group.Language, msgViewCommon), availabilityViewCallback("common", details.SessionID, page, 0)),
+		})
+		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
 			button(message(group.Language, msgRenameSession), "rename:"+details.SessionID),
 		})
 
@@ -289,6 +271,10 @@ func renderSessionDetail(
 			})
 		}
 	}
+
+	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+		button(message(group.Language, msgViewSubmissions), availabilityViewCallback("sub", details.SessionID, page, 0)),
+	})
 
 	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
 		button(message(group.Language, msgDeleteSession), "delete:"+details.SessionID),

@@ -127,22 +127,3 @@ func (runtime *Runtime) handleMembership(
 		runtime.notifyDeparture(ctx, group)
 	}
 }
-
-func chatMemberUser(member *models.ChatMember) *models.User {
-	switch member.Type {
-	case models.ChatMemberTypeOwner:
-		return member.Owner.User
-	case models.ChatMemberTypeAdministrator:
-		return &member.Administrator.User
-	case models.ChatMemberTypeMember:
-		return member.Member.User
-	case models.ChatMemberTypeRestricted:
-		return member.Restricted.User
-	case models.ChatMemberTypeLeft:
-		return member.Left.User
-	case models.ChatMemberTypeBanned:
-		return member.Banned.User
-	default:
-		return nil
-	}
-}

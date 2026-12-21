@@ -639,7 +639,7 @@ Users can select their time zone and Availability through Telegram and persist t
 
 ### Task 17. Submitted Availability Viewing and Display Name Resolution
 
-**Status:** Pending.  
+**Status:** Implemented; real Telegram group verification pending.
 **Original task(s):** 11, 21
 
 
@@ -680,7 +680,7 @@ Current chat members can view the persisted Availability submissions belonging t
 
 ### Task 18. Common Availability Viewing
 
-**Status:** Pending.  
+**Status:** Implemented; real Telegram group verification pending.
 **Original task(s):** 22
 
 **Implementation**
@@ -697,6 +697,9 @@ Current chat members can view the persisted Availability submissions belonging t
 - Prepare the integration point for Session confirmation.
 
 - Keep displayed common ranges and submission count coherent with the Application response. If time zones come from a separate Session read, do not claim the reads are atomic; refresh or handle mismatches. Add confirmation entry only when confirmation is implemented.
+
+The Application returns distinct submission time zones with the common ranges
+and submission count from the same Session read.
 
 **Completion Criteria**
 
@@ -872,8 +875,8 @@ All essential functionality works together in the actual Telegram environment us
 
 - [x] Task 15. Availability Withdrawal
 - [x] Task 16. Availability Submission and Editing
-- [ ] Task 17. Submitted Availability Viewing and Display Name Resolution
-- [ ] Task 18. Common Availability Viewing
+- [x] Task 17. Submitted Availability Viewing and Display Name Resolution
+- [x] Task 18. Common Availability Viewing
 - [ ] Task 19. Session Confirmation
 
 

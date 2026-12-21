@@ -8,6 +8,17 @@ import (
 type messageKey string
 
 const (
+	msgViewSubmissions             messageKey = "view_submissions"
+	msgViewCommon                  messageKey = "view_common"
+	msgSubmissionsTitle            messageKey = "submissions_title"
+	msgNoSubmissions               messageKey = "no_submissions"
+	msgNoFutureSubmission          messageKey = "no_future_submission"
+	msgCommonTitle                 messageKey = "common_title"
+	msgCommonCount                 messageKey = "common_count"
+	msgNoCommon                    messageKey = "no_common"
+	msgNoQualifyingCommon          messageKey = "no_qualifying_common"
+	msgCommonDuration              messageKey = "common_duration"
+	msgBackToDetail                messageKey = "back_to_detail"
 	msgAvailabilityWeekdays        messageKey = "availability_weekdays"
 	msgAvailabilitySavedShort      messageKey = "availability_saved_short"
 	msgAvailabilityUpdatedShort    messageKey = "availability_updated_short"
@@ -111,6 +122,17 @@ const (
 // messageResources keeps translations independent from interaction logic.
 var messageResources = map[Language]map[messageKey]string{
 	LanguageEnglish: {
+		msgViewSubmissions:             "Submitted availability",
+		msgViewCommon:                  "Common availability",
+		msgSubmissionsTitle:            "Submitted availability — %s",
+		msgNoSubmissions:               "No availability has been submitted.",
+		msgNoFutureSubmission:          "Submitted; no current or future availability remains.",
+		msgCommonTitle:                 "Common availability — %s",
+		msgCommonCount:                 "Submissions included: %d",
+		msgNoCommon:                    "No current or future common availability exists.",
+		msgNoQualifyingCommon:          "No current or future common range is at least 30 minutes.",
+		msgCommonDuration:              "Duration: %s",
+		msgBackToDetail:                "Back to session",
 		msgAvailabilityWeekdays:        "Mon Tue Wed Thu Fri Sat Sun",
 		msgAvailabilitySavedShort:      "Availability submitted.",
 		msgAvailabilityUpdatedShort:    "Availability updated.",
@@ -211,6 +233,17 @@ var messageResources = map[Language]map[messageKey]string{
 		msgSettingsSaved:               "Settings updated.",
 	},
 	LanguageKorean: {
+		msgViewSubmissions:             "제출된 가능 시간",
+		msgViewCommon:                  "공통 가능 시간",
+		msgSubmissionsTitle:            "제출된 가능 시간 — %s",
+		msgNoSubmissions:               "제출된 가능 시간이 없습니다.",
+		msgNoFutureSubmission:          "제출했지만 현재 또는 미래의 가능 시간이 없습니다.",
+		msgCommonTitle:                 "공통 가능 시간 — %s",
+		msgCommonCount:                 "포함된 제출: %d",
+		msgNoCommon:                    "현재 또는 미래의 공통 가능 시간이 없습니다.",
+		msgNoQualifyingCommon:          "현재 또는 미래의 공통 가능 시간 중 30분 이상인 구간이 없습니다.",
+		msgCommonDuration:              "기간: %s",
+		msgBackToDetail:                "세션으로 돌아가기",
 		msgAvailabilityWeekdays:        "월 화 수 목 금 토 일",
 		msgAvailabilitySavedShort:      "가능 시간을 제출했습니다.",
 		msgAvailabilityUpdatedShort:    "가능 시간을 수정했습니다.",
