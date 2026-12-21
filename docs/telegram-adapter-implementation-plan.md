@@ -607,7 +607,7 @@ A user can withdraw their Availability, and the submission is removed from SQLit
 
 ### Task 16. Availability Submission and Editing
 
-**Status:** Pending.  
+**Status:** Implemented; real Telegram group verification pending.
 **Original task(s):** 20 (plus relevant portions of 06)
 
 **Implementation**
@@ -871,7 +871,7 @@ All essential functionality works together in the actual Telegram environment us
 ### Phase 4. Availability and Confirmation
 
 - [x] Task 15. Availability Withdrawal
-- [ ] Task 16. Availability Submission and Editing
+- [x] Task 16. Availability Submission and Editing
 - [ ] Task 17. Submitted Availability Viewing and Display Name Resolution
 - [ ] Task 18. Common Availability Viewing
 - [ ] Task 19. Session Confirmation

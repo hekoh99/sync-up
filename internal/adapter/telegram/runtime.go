@@ -17,6 +17,7 @@ import (
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/hekoh99/sync-up/internal/scheduling"
+	"github.com/hekoh99/sync-up/internal/timezone"
 )
 
 const (
@@ -52,6 +53,7 @@ type Runtime struct {
 	startedAt   time.Time
 	getMe       func(context.Context) (*models.BotFullInfo, error)
 	usernames   []string
+	timeZones   *timezone.Searcher
 }
 
 // NewRuntime prepares the bot. The database and its repositories
@@ -75,6 +77,11 @@ func NewRuntime(
 		return nil, errors.New("telegram bot token has an invalid user ID")
 	}
 
+	timeZones, err := timezone.New()
+	if err != nil {
+		return nil, fmt.Errorf("initialize time zone search: %w", err)
+	}
+
 	return &Runtime{
 		chats: chats,
 		authorizer: &authorizer{
@@ -86,6 +93,7 @@ func NewRuntime(
 		scheduling: service,
 		messenger:  messenger,
 		getMe:      messenger.GetMe,
+		timeZones:  timeZones,
 		poller:     &updatePoller{client: client, endpoint: "https://api.telegram.org/bot" + token + "/getUpdates"},
 		logger:     logger,
 	}, nil
@@ -244,7 +252,7 @@ func (runtime *Runtime) admit(ctx context.Context, executor *updateExecutor, upd
 
 func supportedCommand(command string) bool {
 	switch command {
-	case "start", "menu", "cancel", "language", "notifications":
+	case "start", "menu", "cancel", "language", "notifications", "resume", "back":
 		return true
 	default:
 		return false
@@ -380,7 +388,7 @@ func (runtime *Runtime) handleUpdate(ctx context.Context, groupID string, update
 	}
 	if update.Message != nil {
 		if update.Message.ReplyToMessage != nil && !supportedCommand(runtime.messageCommand(update.Message.Text)) {
-			runtime.handleTitleReply(ctx, groupID, update)
+			runtime.handleInputReply(ctx, groupID, update)
 			return
 		}
 

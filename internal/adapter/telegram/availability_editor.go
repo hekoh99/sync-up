@@ -32,8 +32,6 @@ type AvailabilityEditor struct {
 	hadSubmission bool
 }
 
-func (*AvailabilityEditor) inputFlowData() {}
-
 // NewAvailabilityEditor initializes an editor from a complete existing submission,
 // or an empty editor when submission is nil. It never changes persisted data.
 func NewAvailabilityEditor(submission *scheduling.AvailabilitySubmissionDTO) (*AvailabilityEditor, error) {
@@ -87,8 +85,13 @@ func (editor *AvailabilityEditor) SetTimeZone(timeZone string) error {
 		return fmt.Errorf("%w: %s", ErrInvalidTimeZone, timeZone)
 	}
 
-	editor.timeZone = timeZone
+	editor.setValidatedTimeZone(timeZone)
 	return nil
+}
+
+// setValidatedTimeZone requires the caller to have validated the IANA zone.
+func (editor *AvailabilityEditor) setValidatedTimeZone(timeZone string) {
+	editor.timeZone = timeZone
 }
 
 // Ranges returns a copy of the normalized selected UTC ranges.
@@ -120,6 +123,11 @@ func (editor *AvailabilityEditor) ToggleSlot(slot TimeSlot, now time.Time) error
 		return err
 	}
 
+	return editor.toggleRange(slotRange, now)
+}
+
+// toggleRange is used only after a slot has been validated for the current grid.
+func (editor *AvailabilityEditor) toggleRange(slotRange scheduling.TimeRange, now time.Time) error {
 	if editor.selection(slotRange) == SlotFullySelected {
 		return editor.subtractRange(slotRange)
 	}

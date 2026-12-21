@@ -71,6 +71,7 @@ func (poller *updatePoller) getUpdates(ctx context.Context, offset int64) ([]jso
 		} `json:"parameters"`
 		Updates []json.RawMessage `json:"result"`
 	}
+
 	decoder := json.NewDecoder(response.Body)
 	if err := decoder.Decode(&result); err != nil {
 		if response.StatusCode >= 400 {

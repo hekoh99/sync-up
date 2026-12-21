@@ -94,6 +94,11 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 		return
 	}
 
+	if command == "resume" || command == "back" {
+		runtime.resumeAvailability(ctx, group, member, update.Message.From, command == "back")
+		return
+	}
+
 	if adminRequired {
 		view := renderSettings(group, command)
 		runtime.sendRequested(ctx, group, member.ChatID, view.text, view.keyboard)
@@ -151,13 +156,23 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 	parts := strings.Split(callback.Data, ":")
 
 	if callback.Data == "create" {
-		response = runtime.beginSessionFlow(ctx, group, member, &callback.From, flowCreate, "")
+		response = runtime.beginInputFlow(ctx, group, member, &callback.From, flowCreate, "")
 		return
 	}
 
 	if len(parts) == 2 && parts[1] != "" &&
 		(parts[0] == flowRename || parts[0] == flowDelete || parts[0] == flowWithdraw) {
-		response = runtime.beginSessionFlow(ctx, group, member, &callback.From, parts[0], parts[1])
+		response = runtime.beginInputFlow(ctx, group, member, &callback.From, parts[0], parts[1])
+		return
+	}
+
+	if len(parts) == 2 && parts[0] == flowAvailability && parts[1] != "" {
+		response = runtime.beginInputFlow(ctx, group, member, &callback.From, flowAvailability, parts[1])
+		return
+	}
+
+	if len(parts) >= 4 && parts[0] == "a" {
+		response = runtime.handleAvailabilityCallback(ctx, group, member, callback, parts)
 		return
 	}
 

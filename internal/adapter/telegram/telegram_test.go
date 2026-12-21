@@ -18,6 +18,7 @@ import (
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 	"github.com/hekoh99/sync-up/internal/scheduling"
+	"github.com/hekoh99/sync-up/internal/timezone"
 )
 
 func TestGenerateTimeSlotsAcrossDateTransitions(t *testing.T) {
@@ -674,7 +675,9 @@ func TestInputStateManagerOwnsAvailabilityEditor(t *testing.T) {
 			return nil, err
 		}
 
-		return editor, nil
+		return &availabilityFlow{
+			editor: editor,
+		}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -704,16 +707,16 @@ func TestInputStateManagerOwnsAvailabilityEditor(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			results <- manager.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
-				editor, ok := data.(*AvailabilityEditor)
+				flow, ok := data.(*availabilityFlow)
 				if !ok {
 					return data, errors.New("missing availability editor")
 				}
 
-				if err := editor.ToggleSlot(slots[0], slots[0].StartUTC); err != nil {
+				if err := flow.editor.ToggleSlot(slots[0], slots[0].StartUTC); err != nil {
 					return data, err
 				}
 
-				return editor, nil
+				return flow, nil
 			})
 		}()
 	}
@@ -726,8 +729,8 @@ func TestInputStateManagerOwnsAvailabilityEditor(t *testing.T) {
 	}
 
 	err = manager.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
-		editor, ok := data.(*AvailabilityEditor)
-		if !ok || editor.TimeZone() != "UTC" || len(editor.Ranges()) != 0 {
+		flow, ok := data.(*availabilityFlow)
+		if !ok || flow.editor.TimeZone() != "UTC" || len(flow.editor.Ranges()) != 0 {
 			t.Errorf("editor lost or concurrent toggles were not serialized")
 		}
 
@@ -4030,5 +4033,1120 @@ func TestAvailabilityWithdrawalFlow(t *testing.T) {
 	}
 	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
 		t.Fatal("confirmed session left the withdrawal input active")
+	}
+}
+
+func availabilityTestRuntime(t *testing.T) (*Runtime, *recoveryTestRepository, *recoveryTestMessenger, InputKey, *models.Update) {
+	t.Helper()
+
+	groupID := "telegram:-10"
+	session, err := scheduling.NewSession("session", groupID, "Meeting", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repository := &recoveryTestRepository{
+		session: session,
+	}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "new" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	searcher, err := timezone.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-10: {
+				GroupID:          groupID,
+				CurrentChatID:    -10,
+				Language:         LanguageEnglish,
+				NotificationMode: NotificationDefault,
+			},
+		},
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeMember, false),
+			21: testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+	messenger := &recoveryTestMessenger{}
+	runtime := &Runtime{
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		messenger:  messenger,
+		timeZones:  searcher,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, context.Background())
+	t.Cleanup(runtime.recovery.cancel)
+	runtime.recovery.setStatus(groupID, recoveryReady)
+
+	key := InputKey{
+		GroupID: groupID,
+		UserID:  "telegram:20",
+	}
+	callback := &models.Update{
+		ID: 1,
+		CallbackQuery: &models.CallbackQuery{
+			ID: "availability",
+			From: models.User{
+				ID:        20,
+				FirstName: "Member",
+			},
+			Data: "availability:session",
+			Message: models.MaybeInaccessibleMessage{
+				Message: &models.Message{
+					ID: 50,
+					Chat: models.Chat{
+						ID:   -10,
+						Type: models.ChatTypeGroup,
+					},
+				},
+			},
+		},
+	}
+	return runtime, repository, messenger, key, callback
+}
+
+func availabilityTestAction(
+	t *testing.T,
+	runtime *Runtime,
+	key InputKey,
+	callback *models.Update,
+	action string,
+	argument string,
+) string {
+	t.Helper()
+
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data := availabilityCallback(state.FlowID, snapshot.revision, action, argument)
+	callback.ID++
+	callback.CallbackQuery.Data = data
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	return data
+}
+
+func TestAvailabilityNewSubmissionFlow(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	ctx := context.Background()
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+
+	state, err := runtime.inputs.Get(key)
+	if err != nil || state.Step != availabilityZoneInput {
+		t.Fatalf("new availability state = %+v, %v", state, err)
+	}
+	if !strings.Contains(messenger.messages[0].Text, "GeoNames") ||
+		!strings.Contains(messenger.messages[0].Text, "creativecommons.org") {
+		t.Fatal("time zone search prompt omitted attribution")
+	}
+
+	reply := testGroupMessage(-10, 20)
+	reply.Message.Text = "Etc/UTC"
+	reply.Message.ReplyToMessage = &models.Message{
+		ID: int(state.PromptMessageID),
+	}
+	runtime.handleUpdate(ctx, key.GroupID, reply)
+
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.Step != availabilityScreen {
+		t.Fatal("search results did not open an input screen")
+	}
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil || snapshot.view != "zones" {
+		t.Fatal("time zone search results were not retained")
+	}
+
+	zoneIndex := -1
+	for index, result := range snapshot.results {
+		if result.TimeZone == "Etc/UTC" {
+			zoneIndex = index
+			break
+		}
+	}
+	if zoneIndex < 0 {
+		t.Fatal("UTC search result was missing")
+	}
+	if zoneIndex/availabilityPageSize > 0 {
+		availabilityTestAction(t, runtime, key, callback, "page", strconv.Itoa(zoneIndex/availabilityPageSize))
+	}
+	availabilityTestAction(t, runtime, key, callback, "pick", strconv.Itoa(zoneIndex))
+	availabilityTestAction(t, runtime, key, callback, "save", "")
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgAvailabilityEmptySubmit) {
+		t.Fatal("empty submission was accepted")
+	}
+	if repository.updates != 0 {
+		t.Fatal("empty editor changed persisted availability")
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "dateinput", "")
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.Step != availabilityDateInput {
+		t.Fatal("date input prompt did not open")
+	}
+	date := time.Now().UTC().AddDate(0, 0, 1)
+	reply.Message.Text = date.Format("2006-01-02")
+	reply.Message.ReplyToMessage.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(ctx, key.GroupID, reply)
+
+	state, _ = runtime.inputs.Get(key)
+	snapshot, err = runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil || snapshot.view != "slots" || len(snapshot.slots) == 0 {
+		t.Fatal("date reply did not generate slots")
+	}
+
+	callback.CallbackQuery.From.ID = 21
+	availabilityTestAction(t, runtime, key, callback, "slot", "0")
+	callback.CallbackQuery.From.ID = 20
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("another member operated the availability editor")
+	}
+
+	staleButton := availabilityTestAction(t, runtime, key, callback, "slot", "0")
+	state, _ = runtime.inputs.Get(key)
+	snapshot, _ = runtime.availabilitySnapshot(key, state.FlowID)
+	if snapshot.selections[0] != SlotFullySelected || len(snapshot.ranges) != 1 {
+		t.Fatal("slot was not selected in the editor")
+	}
+	if repository.updates != 0 {
+		t.Fatal("editing wrote to the repository before submission")
+	}
+
+	callback.CallbackQuery.Data = staleButton
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("old screen button remained valid")
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "slot", "0")
+	state, _ = runtime.inputs.Get(key)
+	snapshot, _ = runtime.availabilitySnapshot(key, state.FlowID)
+	if snapshot.selections[0] != SlotUnselected || len(snapshot.ranges) != 0 {
+		t.Fatal("fully selected slot was not removed")
+	}
+	availabilityTestAction(t, runtime, key, callback, "slot", "0")
+
+	availabilityTestAction(t, runtime, key, callback, "summary", "")
+	state, _ = runtime.inputs.Get(key)
+	beforeResume := state.PromptMessageID
+	command := testGroupMessage(-10, 20)
+	command.Message.Text = "/resume"
+	runtime.handleUpdate(ctx, key.GroupID, command)
+	state, _ = runtime.inputs.Get(key)
+	if state.PromptMessageID == beforeResume {
+		t.Fatal("resume did not issue a new editor screen")
+	}
+
+	messageCount := len(messenger.messages)
+	availabilityTestAction(t, runtime, key, callback, "save", "")
+	if repository.updates != 1 || len(messenger.messages) != messageCount+1 ||
+		!messenger.messages[messageCount].DisableNotification {
+		t.Fatal("new availability did not produce one silent result")
+	}
+	stored, err := runtime.scheduling.GetMyAvailability(ctx, "session", key.GroupID, key.UserID)
+	if err != nil || stored == nil || stored.TimeZone != "Etc/UTC" || len(stored.Ranges) != 1 {
+		t.Fatalf("stored availability = %+v, %v", stored, err)
+	}
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("submitted editor remained active")
+	}
+}
+
+func TestAvailabilityEditingPreservesExactRangesAndTimeZoneChanges(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	ctx := context.Background()
+	tomorrow := time.Now().UTC().AddDate(0, 0, 1)
+	dayStart := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(), 0, 0, 0, 0, time.UTC)
+
+	past, err := scheduling.NewTimeRange(time.Now().Add(-3*time.Hour), time.Now().Add(-2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial, err := scheduling.NewTimeRange(dayStart.Add(9*time.Hour+10*time.Minute), dayStart.Add(9*time.Hour+20*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := scheduling.NewAvailability([]scheduling.TimeRange{past, partial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", initial); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	state, err := runtime.inputs.Get(key)
+	if err != nil || state.Step != availabilityScreen {
+		t.Fatal("existing availability did not open an editor")
+	}
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil || snapshot.zone != "UTC" || !snapshot.hadSubmission || len(snapshot.ranges) != 2 {
+		t.Fatalf("existing selection = %+v, %v", snapshot, err)
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "dateinput", "")
+	state, _ = runtime.inputs.Get(key)
+	reply := testGroupMessage(-10, 20)
+	reply.Message.Text = tomorrow.Format("2006-01-02")
+	reply.Message.ReplyToMessage = &models.Message{
+		ID: int(state.PromptMessageID),
+	}
+	runtime.handleUpdate(ctx, key.GroupID, reply)
+	state, _ = runtime.inputs.Get(key)
+	snapshot, err = runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slotIndex := -1
+	for index, slot := range snapshot.slots {
+		if slot.StartUTC.Equal(dayStart.Add(9 * time.Hour)) {
+			slotIndex = index
+			break
+		}
+	}
+	if slotIndex < 0 || snapshot.selections[slotIndex] != SlotPartiallySelected {
+		t.Fatal("non-aligned range was not shown as a partial slot")
+	}
+
+	page := slotIndex / availabilityPageSize
+	availabilityTestAction(t, runtime, key, callback, "page", strconv.Itoa(page))
+	availabilityTestAction(t, runtime, key, callback, "slot", strconv.Itoa(slotIndex))
+	state, _ = runtime.inputs.Get(key)
+	snapshot, _ = runtime.availabilitySnapshot(key, state.FlowID)
+	if snapshot.selections[slotIndex] != SlotFullySelected || len(snapshot.ranges) != 2 ||
+		!snapshot.ranges[0].Start().Equal(past.Start()) ||
+		!snapshot.ranges[1].Start().Equal(dayStart.Add(9*time.Hour)) ||
+		!snapshot.ranges[1].End().Equal(dayStart.Add(9*time.Hour+30*time.Minute)) {
+		t.Fatalf("partial selection changed exact ranges incorrectly: %+v", snapshot.ranges)
+	}
+
+	stored, err := runtime.scheduling.GetMyAvailability(ctx, "session", key.GroupID, key.UserID)
+	if err != nil || stored == nil || len(stored.Ranges) != 2 || !stored.Ranges[1].Start.Equal(partial.Start()) {
+		t.Fatal("editing changed persisted availability before submission")
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "summary", "")
+	availabilityTestAction(t, runtime, key, callback, "zone", "")
+	state, _ = runtime.inputs.Get(key)
+	reply.Message.Text = "Asia/Seoul"
+	reply.Message.ReplyToMessage.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(ctx, key.GroupID, reply)
+	state, _ = runtime.inputs.Get(key)
+	snapshot, _ = runtime.availabilitySnapshot(key, state.FlowID)
+
+	zoneIndex := -1
+	for index, result := range snapshot.results {
+		if result.TimeZone == "Asia/Seoul" {
+			zoneIndex = index
+			break
+		}
+	}
+	if zoneIndex < 0 {
+		t.Fatal("Seoul time zone was missing")
+	}
+	if zoneIndex/availabilityPageSize > 0 {
+		availabilityTestAction(t, runtime, key, callback, "page", strconv.Itoa(zoneIndex/availabilityPageSize))
+	}
+	availabilityTestAction(t, runtime, key, callback, "pick", strconv.Itoa(zoneIndex))
+	state, _ = runtime.inputs.Get(key)
+	snapshot, _ = runtime.availabilitySnapshot(key, state.FlowID)
+	if snapshot.zone != "Asia/Seoul" || !snapshot.ranges[0].Start().Equal(past.Start()) ||
+		!snapshot.ranges[1].Start().Equal(dayStart.Add(9*time.Hour)) {
+		t.Fatal("changing time zone shifted existing UTC instants")
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "remove", "0")
+	state, _ = runtime.inputs.Get(key)
+	snapshot, _ = runtime.availabilitySnapshot(key, state.FlowID)
+	if len(snapshot.ranges) != 2 || !snapshot.ranges[0].Start().Equal(past.Start()) {
+		t.Fatal("hidden past availability was removed")
+	}
+
+	messagesBefore := len(messenger.messages)
+	editsBefore := len(messenger.edits)
+	availabilityTestAction(t, runtime, key, callback, "save", "")
+	if len(messenger.messages) != messagesBefore || len(messenger.edits) != editsBefore+1 {
+		t.Fatal("editing an existing submission sent an automatic announcement")
+	}
+	stored, err = runtime.scheduling.GetMyAvailability(ctx, "session", key.GroupID, key.UserID)
+	if err != nil || stored == nil || stored.TimeZone != "Asia/Seoul" || len(stored.Ranges) != 2 ||
+		!stored.Ranges[0].Start.Equal(past.Start()) ||
+		!stored.Ranges[1].Start.Equal(dayStart.Add(9*time.Hour)) {
+		t.Fatalf("stored edited submission = %+v, %v", stored, err)
+	}
+}
+
+func TestAvailabilityEmptyEditCancellationAndExpiry(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	ctx := context.Background()
+	now := time.Now()
+	runtime.inputs.now = func() time.Time { return now }
+
+	start := now.Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	availabilityTestAction(t, runtime, key, callback, "remove", "0")
+	availabilityTestAction(t, runtime, key, callback, "save", "")
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgAvailabilityEmptySubmit) {
+		t.Fatal("empty edit did not direct the user to withdrawal")
+	}
+
+	stored, err := runtime.scheduling.GetMyAvailability(ctx, "session", key.GroupID, key.UserID)
+	if err != nil || stored == nil || len(stored.Ranges) != 1 {
+		t.Fatal("empty edit changed persisted availability")
+	}
+
+	command := testGroupMessage(-10, 20)
+	command.Message.Text = "/cancel"
+	runtime.handleUpdate(ctx, key.GroupID, command)
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("cancel did not discard the temporary editor")
+	}
+	stored, err = runtime.scheduling.GetMyAvailability(ctx, "session", key.GroupID, key.UserID)
+	if err != nil || stored == nil || !stored.Ranges[0].Start.Equal(start) {
+		t.Fatal("cancelling changed persisted availability")
+	}
+
+	callback.CallbackQuery.Data = "availability:session"
+	callback.CallbackQuery.Message.Message.ID = 50
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := availabilityCallback(state.FlowID, snapshot.revision, "save", "")
+
+	now = now.Add(inputStateTimeout)
+	callback.CallbackQuery.Data = stale
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("expired availability callback remained valid")
+	}
+	if repository.updates != 0 {
+		t.Fatal("expired editor wrote to the repository")
+	}
+}
+
+func TestAvailabilityEditorRejectsConfirmedSession(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	ctx := context.Background()
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.session.Confirm(timeRange, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	callback.CallbackQuery.Data = availabilityCallback(state.FlowID, snapshot.revision, "save", "")
+	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgSessionClosed) {
+		t.Fatal("editor did not reject a confirmed session")
+	}
+	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("confirmed session did not invalidate the editor")
+	}
+	if repository.updates != 0 {
+		t.Fatal("confirmed session editor attempted a write")
+	}
+}
+
+func TestAvailabilityResumeAfterScreenDeliveryFailure(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	ctx := context.Background()
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	messenger.editError = errors.New("screen update failed")
+	oldButton := availabilityTestAction(t, runtime, key, callback, "remove", "0")
+	if !strings.Contains(messenger.callbacks[len(messenger.callbacks)-1].Text, "/resume") {
+		t.Fatal("screen update failure did not explain how to resume")
+	}
+
+	messenger.editError = nil
+	command := testGroupMessage(-10, 20)
+	command.Message.Text = "/resume"
+	runtime.handleUpdate(ctx, key.GroupID, command)
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil || len(snapshot.ranges) != 0 {
+		t.Fatal("resume lost the temporary selection")
+	}
+
+	callback.CallbackQuery.Data = oldButton
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("the earlier screen remained valid after resumption")
+	}
+
+	stored, err := runtime.scheduling.GetMyAvailability(ctx, "session", key.GroupID, key.UserID)
+	if err != nil || stored == nil || len(stored.Ranges) != 1 {
+		t.Fatal("temporary edit or resume changed persisted data")
+	}
+}
+
+func TestAvailabilitySlotScreenDistinguishesRepeatedTimes(t *testing.T) {
+	date := LocalDate{
+		Year:  2030,
+		Month: time.November,
+		Day:   3,
+	}
+	slots, err := GenerateTimeSlots(date, "America/New_York", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := availabilitySnapshot{
+		view:       "slots",
+		date:       date,
+		slots:      slots,
+		selections: make([]SlotSelection, len(slots)),
+	}
+
+	for index := range slots {
+		snapshot.visibleSlots = append(snapshot.visibleSlots, index)
+	}
+
+	var labels []string
+	for page := 0; page*availabilityPageSize < len(slots); page++ {
+		snapshot.page = page
+		view := renderAvailability(ChatGroup{}, "flow", snapshot)
+		for _, row := range view.keyboard {
+			for _, item := range row {
+				labels = append(labels, item.Text)
+			}
+		}
+	}
+
+	joined := strings.Join(labels, "\n")
+	if !strings.Contains(joined, "01:00 -0400") || !strings.Contains(joined, "01:00 -0500") {
+		t.Fatalf("repeated slots are not distinguishable: %s", joined)
+	}
+}
+
+func TestAvailabilitySubmissionIsNotRepeatedAfterResultFailure(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	ctx := context.Background()
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	messenger.editError = errors.New("result update failed")
+	button := availabilityTestAction(t, runtime, key, callback, "save", "")
+	if repository.updates != 1 || messenger.callbacks[len(messenger.callbacks)-1].Text !=
+		message(LanguageEnglish, msgAvailabilityUpdatedShort) {
+		t.Fatal("failed result refresh concealed the successful submission")
+	}
+
+	messenger.editError = nil
+	callback.CallbackQuery.Data = button
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	if repository.updates != 1 || messenger.callbacks[len(messenger.callbacks)-1].Text !=
+		message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("failed result refresh allowed the submission to be repeated")
+	}
+}
+
+func TestAvailabilityInitialSubmissionNotificationModes(t *testing.T) {
+	for _, testCase := range []struct {
+		name        string
+		mode        NotificationMode
+		wantMessage bool
+	}{
+		{
+			name:        "default",
+			mode:        NotificationDefault,
+			wantMessage: true,
+		},
+		{
+			name:        "silent",
+			mode:        NotificationSilent,
+			wantMessage: true,
+		},
+		{
+			name: "off",
+			mode: NotificationOff,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+			group := runtime.chats.(*testRuntimeChats).groups[-10]
+			group.NotificationMode = testCase.mode
+			runtime.chats.(*testRuntimeChats).groups[-10] = group
+
+			runtime.handleUpdate(context.Background(), key.GroupID, callback)
+			state, err := runtime.inputs.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			start := time.Now().Add(time.Hour)
+			slot, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			selection, err := scheduling.NewAvailability([]scheduling.TimeRange{slot})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = runtime.inputs.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
+				flow := data.(*availabilityFlow)
+				flow.editor.setValidatedTimeZone("UTC")
+				flow.editor.availability = selection
+				flow.view = "summary"
+				return flow, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			state.Step = availabilityScreen
+			if _, err := runtime.inputs.Update(key, state.FlowID, state); err != nil {
+				t.Fatal(err)
+			}
+
+			messagesBefore := len(messenger.messages)
+			editsBefore := len(messenger.edits)
+			availabilityTestAction(t, runtime, key, callback, "save", "")
+			if repository.updates != 1 {
+				t.Fatal("submission was not saved")
+			}
+
+			if testCase.wantMessage {
+				if len(messenger.messages) != messagesBefore+1 || !messenger.messages[messagesBefore].DisableNotification {
+					t.Fatal("initial result was not sent as one silent announcement")
+				}
+			} else if len(messenger.messages) != messagesBefore || len(messenger.edits) != editsBefore+1 {
+				t.Fatal("notification off did not update the requested screen without an announcement")
+			}
+		})
+	}
+}
+
+func TestAvailabilityHiddenRangesKeepTheirRemovalIdentity(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	now := time.Now()
+	past, err := scheduling.NewTimeRange(now.Add(-4*time.Hour), now.Add(-3*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	future, err := scheduling.NewTimeRange(now.Add(time.Hour), now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selection, err := scheduling.NewAvailability([]scheduling.TimeRange{past, future})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", selection); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	view := messenger.messages[len(messenger.messages)-1]
+	if strings.Contains(view.Text, past.Start().UTC().Format("2006-01-02 15:04")) {
+		t.Fatal("editor displayed a past range")
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "remove", "1")
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil || len(snapshot.ranges) != 1 || !snapshot.ranges[0].Start().Equal(past.Start()) {
+		t.Fatal("removing the visible range changed the hidden range")
+	}
+
+	stored, err := runtime.scheduling.GetMyAvailability(context.Background(), "session", key.GroupID, key.UserID)
+	if err != nil || len(stored.Ranges) != 2 {
+		t.Fatal("editor changed persistence before submission")
+	}
+}
+
+func TestAvailabilityEditingDismissesPendingReplacement(t *testing.T) {
+	runtime, repository, _, key, callback := availabilityTestRuntime(t)
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selection, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", selection); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pending := inputReplacement{
+		FlowID:          state.FlowID,
+		PromptMessageID: 99,
+		Operation:       flowCreate,
+	}
+	if err := runtime.inputs.SetReplacement(key, pending); err != nil {
+		t.Fatal(err)
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "remove", "0")
+	if runtime.inputs.HasReplacement(key, state.FlowID) {
+		t.Fatal("continuing the original flow left its replacement confirmation active")
+	}
+
+	replacement := InputState{
+		Operation: flowCreate,
+	}
+	if _, err := runtime.inputs.ConfirmReplacement(key, state.FlowID, 99, replacement); err == nil {
+		t.Fatal("an obsolete confirmation replaced the edited flow")
+	}
+}
+
+func TestAvailabilityZoneChangeResetsCalendar(t *testing.T) {
+	runtime, repository, _, key, callback := availabilityTestRuntime(t)
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selection, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", selection); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	availabilityTestAction(t, runtime, key, callback, "calendar", "")
+	availabilityTestAction(t, runtime, key, callback, "month", "1")
+	availabilityTestAction(t, runtime, key, callback, "summary", "")
+	availabilityTestAction(t, runtime, key, callback, "zone", "")
+
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reply := testGroupMessage(-10, 20)
+	reply.Message.Text = "Asia/Seoul"
+	reply.Message.ReplyToMessage = &models.Message{
+		ID: int(state.PromptMessageID),
+	}
+	runtime.handleUpdate(context.Background(), key.GroupID, reply)
+	state, _ = runtime.inputs.Get(key)
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	index := -1
+	for i, result := range snapshot.results {
+		if result.TimeZone == "Asia/Seoul" {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		t.Fatal("missing time zone result")
+	}
+
+	if index/availabilityPageSize > 0 {
+		availabilityTestAction(t, runtime, key, callback, "page", strconv.Itoa(index/availabilityPageSize))
+	}
+	availabilityTestAction(t, runtime, key, callback, "pick", strconv.Itoa(index))
+	availabilityTestAction(t, runtime, key, callback, "calendar", "")
+
+	state, _ = runtime.inputs.Get(key)
+	snapshot, err = runtime.availabilitySnapshot(key, state.FlowID)
+	location, locationError := time.LoadLocation("Asia/Seoul")
+	if err != nil || locationError != nil {
+		t.Fatal("unable to inspect calendar")
+	}
+
+	now := time.Now().In(location)
+	if snapshot.month.Year() != now.Year() || snapshot.month.Month() != now.Month() {
+		t.Fatalf("calendar retained the previous time zone's navigation: %v", snapshot.month)
+	}
+}
+
+func TestAvailabilityDeliveryFailuresOfferResume(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selection, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", selection); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	messenger.sendError = errors.New("delivery failed")
+	availabilityTestAction(t, runtime, key, callback, "zone", "")
+	if !strings.Contains(messenger.callbacks[len(messenger.callbacks)-1].Text, "/resume") {
+		t.Fatal("failed input prompt omitted resume guidance")
+	}
+
+	command := testGroupMessage(-10, 20)
+	command.Message.Text = "/resume"
+	runtime.handleUpdate(context.Background(), key.GroupID, command)
+	if !strings.Contains(messenger.messages[len(messenger.messages)-1].Text, "/resume") {
+		t.Fatal("failed resume omitted resume guidance")
+	}
+
+	messenger.sendError = nil
+	runtime.handleUpdate(context.Background(), key.GroupID, command)
+	state, err := runtime.inputs.Get(key)
+	if err != nil || state.Step != availabilityZoneInput {
+		t.Fatal("resume did not restore the time zone prompt")
+	}
+
+	reply := testGroupMessage(-10, 20)
+	reply.Message.Text = "UTC"
+	reply.Message.ReplyToMessage = &models.Message{
+		ID: int(state.PromptMessageID),
+	}
+	messenger.sendError = errors.New("delivery failed")
+	runtime.handleUpdate(context.Background(), key.GroupID, reply)
+	if !strings.Contains(messenger.messages[len(messenger.messages)-1].Text, "/resume") {
+		t.Fatal("failed search results omitted resume guidance")
+	}
+
+	messenger.sendError = nil
+	runtime.handleUpdate(context.Background(), key.GroupID, command)
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.Step != availabilityScreen {
+		t.Fatal("search results could not be resumed")
+	}
+}
+
+func TestAvailabilityViewsHidePastPortions(t *testing.T) {
+	now := time.Now().UTC()
+	pastStart := now.Add(-48 * time.Hour)
+	pastEnd := now.Add(-47 * time.Hour)
+	ongoingStart := now.Add(-24 * time.Hour)
+	ongoingEnd := now.Add(time.Hour)
+
+	past, err := scheduling.NewTimeRange(pastStart, pastEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ongoing, err := scheduling.NewTimeRange(ongoingStart, ongoingEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := availabilitySnapshot{
+		zone:          "UTC",
+		ranges:        []scheduling.TimeRange{past, ongoing},
+		visibleRanges: []int{1},
+		observedAt:    now,
+	}
+	view := renderAvailability(ChatGroup{}, "flow", snapshot)
+	result := formatAvailabilityRanges("UTC", []scheduling.TimeRangeDTO{
+		{
+			Start: pastStart,
+			End:   pastEnd,
+		},
+		{
+			Start: ongoingStart,
+			End:   ongoingEnd,
+		},
+	})
+
+	for _, text := range []string{view.text, result} {
+		if strings.Contains(text, pastStart.Format("2006-01-02 15:04")) ||
+			strings.Contains(text, ongoingStart.Format("2006-01-02 15:04")) {
+			t.Fatalf("view included past availability: %s", text)
+		}
+
+		if !strings.Contains(text, ongoingEnd.Format("2006-01-02 15:04")) {
+			t.Fatalf("view omitted the remaining ongoing range: %s", text)
+		}
+	}
+
+	if !snapshot.ranges[1].Start().Equal(ongoingStart) {
+		t.Fatal("rendering changed the stored boundary")
+	}
+}
+
+func TestAvailabilityCallbacksUseRenderedRangePage(t *testing.T) {
+	for _, action := range []string{"page", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+			now := time.Now()
+			past, err := scheduling.NewTimeRange(now.Add(-2*time.Minute), now.Add(-time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ranges := []scheduling.TimeRange{past}
+			for index := 0; index < 6; index++ {
+				start := now.Add(time.Duration(index+1) * time.Hour)
+				selected, err := scheduling.NewTimeRange(start, start.Add(30*time.Minute))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				ranges = append(ranges, selected)
+			}
+
+			selection, err := scheduling.NewAvailability(ranges)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := repository.session.SubmitAvailability(key.UserID, "UTC", selection); err != nil {
+				t.Fatal(err)
+			}
+
+			runtime.handleUpdate(context.Background(), key.GroupID, callback)
+			state, err := runtime.inputs.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = runtime.inputs.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
+				flow := data.(*availabilityFlow)
+				flow.observedAt = now.Add(-3 * time.Minute)
+				if action == "remove" {
+					flow.page = 1
+				}
+
+				return flow, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+			if err != nil || len(snapshot.visibleRanges) != 7 {
+				t.Fatal("rendered screen did not include the formerly visible range")
+			}
+
+			argument := "1"
+			if action == "remove" {
+				argument = "6"
+			}
+
+			view := renderAvailability(ChatGroup{}, state.FlowID, snapshot)
+			buttonData := availabilityCallback(state.FlowID, snapshot.revision, action, argument)
+			found := false
+			for _, row := range view.keyboard {
+				for _, item := range row {
+					if item.CallbackData == buttonData {
+						found = true
+					}
+				}
+			}
+
+			if !found {
+				t.Fatal("expected action was not present on the rendered page")
+			}
+
+			availabilityTestAction(t, runtime, key, callback, action, argument)
+			if messenger.callbacks[len(messenger.callbacks)-1].Text != "" {
+				t.Fatal("time passage invalidated a button on the rendered page")
+			}
+
+			state, _ = runtime.inputs.Get(key)
+			snapshot, err = runtime.availabilitySnapshot(key, state.FlowID)
+			if err != nil || len(snapshot.visibleRanges) > 6 {
+				t.Fatal("updated screen did not hide the expired range")
+			}
+
+			if action == "remove" && (len(snapshot.ranges) != 6 ||
+				!snapshot.ranges[0].Start().Equal(past.Start()) ||
+				!snapshot.ranges[5].Start().Equal(ranges[5].Start())) {
+				t.Fatal("removal did not target the range shown on the original page")
+			}
+
+			stored, err := runtime.scheduling.GetMyAvailability(context.Background(), "session", key.GroupID, key.UserID)
+			if err != nil || len(stored.Ranges) != 7 {
+				t.Fatal("screen navigation changed persisted availability")
+			}
+		})
+	}
+}
+
+func TestAvailabilityElapsedSlotRefreshesWithoutChangingSelection(t *testing.T) {
+	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
+	now := time.Now().UTC()
+	pastStart := now.Add(-time.Minute)
+	futureStart := now.Add(time.Hour)
+
+	past, err := scheduling.NewTimeRange(pastStart, pastStart.Add(timeSlotDuration))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selection, err := scheduling.NewAvailability([]scheduling.TimeRange{past})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.session.SubmitAvailability(key.UserID, "UTC", selection); err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slots := []TimeSlot{
+		{
+			StartUTC:   pastStart,
+			EndUTC:     pastStart.Add(timeSlotDuration),
+			LocalStart: pastStart,
+			LocalEnd:   pastStart.Add(timeSlotDuration),
+		},
+		{
+			StartUTC:   futureStart,
+			EndUTC:     futureStart.Add(timeSlotDuration),
+			LocalStart: futureStart,
+			LocalEnd:   futureStart.Add(timeSlotDuration),
+		},
+	}
+
+	err = runtime.inputs.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
+		flow := data.(*availabilityFlow)
+		flow.view = "slots"
+		flow.slots = slots
+		flow.observedAt = now.Add(-2 * time.Minute)
+		return flow, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldButton := availabilityTestAction(t, runtime, key, callback, "slot", "0")
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgAvailabilityPast) {
+		t.Fatal("elapsed slot was not rejected")
+	}
+
+	state, _ = runtime.inputs.Get(key)
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil || len(snapshot.visibleSlots) != 1 || snapshot.visibleSlots[0] != 1 ||
+		len(snapshot.ranges) != 1 || !snapshot.ranges[0].Start().Equal(pastStart) {
+		t.Fatal("refresh failed to hide the elapsed slot while preserving the selected range")
+	}
+
+	callback.CallbackQuery.Data = oldButton
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
+		t.Fatal("the old slot button remained valid after refresh")
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "slot", "1")
+	state, _ = runtime.inputs.Get(key)
+	snapshot, err = runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil || len(snapshot.ranges) != 2 || !snapshot.ranges[0].Start().Equal(pastStart) {
+		t.Fatal("future slot selection changed the existing past range")
 	}
 }

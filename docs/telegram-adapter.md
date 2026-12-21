@@ -162,6 +162,8 @@ The Bot does not automatically pin the main menu.
 | `/start` | Introduce SyncUp and display the main menu |
 | `/menu` | Display the current main menu |
 | `/cancel` | Cancel the user's active input flow |
+| `/resume` | Resume the user's availability editing flow |
+| `/back` | Return to the availability editing summary |
 | `/language` | Configure the group's language |
 | `/notifications` | Configure the group's notification policy |
 
@@ -401,6 +403,10 @@ Existing submissions are loaded into the editing state when the user begins an e
 
 Preserve exact stored UTC ranges, including past and non-slot-aligned boundaries. Show slots as unselected, partially selected, or fully selected. Selecting a partial slot adds the entire slot; selecting a full slot removes that slot's interval. Allow exact removal of an existing range. New selections cannot start in the past. Time zone changes remain in the editor until final submission and preserve existing UTC instants.
 
+Hide past availability in editing and submission-result views. For a range
+that is still ongoing, display only its current and future portion. Its stored
+boundaries remain unchanged unless the user explicitly removes that range.
+
 ### 8.6. Editing State
 
 All intermediate editing changes are stored exclusively in the adapter's in-memory Conversation State.
@@ -572,6 +578,8 @@ Interactions with expired input screens produce an appropriate expiration messag
 Calling `/menu` does not cancel an active input flow.
 
 A user may resume an existing flow through its valid input screen.
+For availability editing, `/resume` restores the current screen and `/back`
+returns to the selection summary.
 
 Calling `/cancel` discards the user's active input state.
 

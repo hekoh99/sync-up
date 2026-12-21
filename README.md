@@ -68,8 +68,8 @@ is for development only. In a group, `/start` and `/menu` display the menu
 and allow members to browse existing Sessions; `/cancel` clears their active
 input. Administrators can use `/language` and `/notifications` to change group
 settings. Members can create Sessions, rename Open Sessions, delete Open
-or Confirmed Sessions, and withdraw existing availability. Availability editing
-is planned in a later task.
+or Confirmed Sessions, and submit, edit, or withdraw availability. Availability
+editing supports `/resume` and `/back`; unsubmitted edits remain in memory.
 It does reconcile existing Open Session submissions against current Telegram
 membership at startup and after administrator access is restored. Observed
 member departures can also remove Open Session submissions. Real Telegram

@@ -188,7 +188,8 @@ func (manager *InputStateManager) Update(key InputKey, flowID string, state Inpu
 // UpdateData accesses or replaces typed flow data while the manager is locked.
 // The callback must not retain the data, call the manager, or perform external
 // operations. It must handle errors before mutating data; changes to referenced
-// mutable data cannot be rolled back if the callback returns an error.
+// mutable data cannot be rolled back if the callback returns an error. A
+// successful change dismisses any pending replacement of the active flow.
 func (manager *InputStateManager) UpdateData(
 	key InputKey,
 	flowID string,
@@ -218,7 +219,33 @@ func (manager *InputStateManager) UpdateData(
 	state.data = data
 	state.LastActivity = now
 	manager.states[key] = state
+	delete(manager.replacements, key)
 	return nil
+}
+
+// ReadData provides a synchronized snapshot without extending inactivity.
+// The callback must not retain mutable flow data or perform external work.
+func (manager *InputStateManager) ReadData(
+	key InputKey,
+	flowID string,
+	read func(InputFlowData) error,
+) error {
+	if read == nil {
+		return ErrInvalidInputState
+	}
+
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	state, exists := manager.active(key, manager.now())
+	if !exists {
+		return ErrInputNotFound
+	}
+	if state.FlowID != flowID {
+		return ErrInputOutdated
+	}
+
+	return read(state.data)
 }
 
 // Remove completes or cancels a specific flow without affecting a replacement.
