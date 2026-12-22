@@ -740,7 +740,7 @@ A valid common availability range can be confirmed and persisted in SQLite. The 
 
 ### Task 20. Error Handling and Graceful Shutdown
 
-**Status:** Pending.  
+**Status:** Implemented; real Telegram group verification pending.
 **Original task(s):** 27
 
 Integrate the error handling and execution controls implemented throughout the preceding tasks and verify their behavior in the actual runtime environment.
@@ -774,6 +774,12 @@ Integrate the error handling and execution controls implemented throughout the p
 - Do not introduce persistent Update records or an exactly-once processing system.
 
 - This task is a consolidation and verification pass, not the first implementation of runtime safety. Each previous task must already handle errors, callback acknowledgement, appropriate retry and shutdown integration at its own boundary.
+
+Authorization and startup lookups retry transient transport and server errors
+within bounded deadlines. Display-name lookup makes one short attempt and uses
+its fallback on failure. Message delivery retries explicit rate limits only;
+an uncertain delivery does not cause the Scheduling operation or message send
+to be repeated.
 
 **Completion Criteria**
 
@@ -882,7 +888,7 @@ All essential functionality works together in the actual Telegram environment us
 
 ### Phase 5. Reliability and Deployment
 
-- [ ] Task 20. Error Handling and Graceful Shutdown
+- [x] Task 20. Error Handling and Graceful Shutdown
 - [ ] Task 21. End-to-End Integration and Deployment Readiness
 
 

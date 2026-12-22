@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -58,8 +59,14 @@ func (poller *updatePoller) getUpdates(ctx context.Context, offset int64) ([]jso
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+
+		var networkError net.Error
+		if errors.As(err, &networkError) && networkError.Timeout() {
+			return nil, fmt.Errorf("telegram polling timed out: %w", context.DeadlineExceeded)
+		}
+
 		// Transport errors can contain the token-bearing URL.
-		return nil, errors.New("telegram polling request failed")
+		return nil, errPollingTransport
 	}
 	defer response.Body.Close()
 

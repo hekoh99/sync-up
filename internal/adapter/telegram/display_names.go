@@ -15,6 +15,7 @@ const (
 	displayNameLifetime        = 10 * time.Minute
 	displayNameFailureLifetime = time.Minute
 	displayNameCleanupInterval = time.Minute
+	displayNameLookupBudget    = time.Second
 )
 
 type displayNameEntry struct {
@@ -69,6 +70,13 @@ func (cache *displayNameCache) pruneExpired() {
 	}
 }
 
+func (cache *displayNameCache) clear() {
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+
+	clear(cache.entries)
+}
+
 func (cache *displayNameCache) store(key displayNameKey, name string, lifetime time.Duration) {
 	cache.mutex.Lock()
 	defer cache.mutex.Unlock()
@@ -100,15 +108,16 @@ func (cache *displayNameCache) resolve(ctx context.Context, group ChatGroup, use
 		return userID
 	}
 
-	var member *models.ChatMember
-	err = retryRateLimit(ctx, func() error {
-		var lookupError error
-		member, lookupError = cache.members.GetChatMember(ctx, &bot.GetChatMemberParams{
-			ChatID: group.CurrentChatID,
-			UserID: identifier,
-		})
+	if ctx.Err() != nil {
+		return userID
+	}
 
-		return lookupError
+	lookupContext, cancel := context.WithTimeout(ctx, displayNameLookupBudget)
+	defer cancel()
+
+	member, err := cache.members.GetChatMember(lookupContext, &bot.GetChatMemberParams{
+		ChatID: group.CurrentChatID,
+		UserID: identifier,
 	})
 	if err != nil {
 		if ctx.Err() == nil {

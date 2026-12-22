@@ -108,7 +108,7 @@ func (recovery *groupRecovery) start() {
 			if recovery.ctx.Err() != nil {
 				return
 			}
-			recovery.logger.Warn("telegram recovery target lookup failed; retrying", "error", err)
+			logFailure(recovery.logger, "telegram recovery target lookup failed; retrying", err, false)
 			if waitForRetry(recovery.ctx, recoveryRetryDelay) != nil {
 				return
 			}
@@ -145,7 +145,7 @@ func (recovery *groupRecovery) schedule(groupID string) {
 			recovery.recover(ctx, groupID)
 		})
 		if err != nil && retryContext.Err() == nil {
-			recovery.logger.Error("telegram recovery admission failed", "group_id", groupID, "error", err)
+			logFailure(recovery.logger, "telegram recovery admission failed", err, false, "group_id", groupID)
 		}
 	}()
 }
@@ -153,20 +153,22 @@ func (recovery *groupRecovery) schedule(groupID string) {
 func (recovery *groupRecovery) recover(ctx context.Context, groupID string) {
 	recovery.setStatus(groupID, recoveryUnknown)
 	if err := recovery.reconcileGroup(ctx, groupID); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+
 		if errors.Is(err, ErrBotAdminRequired) || errors.Is(err, ErrChatNotFound) ||
 			errors.Is(err, errInvalidRecoveryIdentity) {
 			recovery.setStatus(groupID, recoveryBlocked)
-			recovery.logger.Warn("telegram group recovery requires a state change", "group_id", groupID, "error", err)
+			logFailure(recovery.logger, "telegram group recovery requires a state change", err, false, "group_id", groupID)
 			return
 		}
-		recovery.logger.Warn("telegram group recovery failed; retrying", "group_id", groupID, "error", err)
+		logFailure(recovery.logger, "telegram group recovery failed; retrying", err, false, "group_id", groupID)
 		recovery.schedule(groupID)
 		return
 	}
 	recovery.setStatus(groupID, recoveryReady)
 }
-
-var errInvalidRecoveryIdentity = errors.New("invalid telegram submitter identity")
 
 func (recovery *groupRecovery) reconcileGroup(ctx context.Context, groupID string) error {
 	group, err := recovery.chats.FindByGroupID(ctx, groupID)
@@ -237,7 +239,7 @@ func (runtime *Runtime) notifyDeparture(ctx context.Context, group ChatGroup) {
 	}
 	text := message(group.Language, msgDepartureNotice)
 	if err := runtime.sendGroupMessage(ctx, group.CurrentChatID, text, true); err != nil {
-		runtime.logger.Warn("telegram departure notification failed", "group_id", group.GroupID)
+		logFailure(runtime.logger, "telegram departure notification failed", err, true, "group_id", group.GroupID)
 	}
 }
 
@@ -249,7 +251,7 @@ func (runtime *Runtime) sendWelcome(ctx context.Context, group ChatGroup) {
 	text := message(group.Language, msgGroupWelcome)
 	silent := group.NotificationMode == NotificationSilent
 	if err := runtime.sendGroupMessage(ctx, group.CurrentChatID, text, silent); err != nil {
-		runtime.logger.Warn("telegram welcome delivery failed", "group_id", group.GroupID)
+		logFailure(runtime.logger, "telegram welcome delivery failed", err, true, "group_id", group.GroupID)
 	}
 }
 

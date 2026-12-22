@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -1381,7 +1384,7 @@ func TestRateLimitRetryIsBounded(t *testing.T) {
 		attempts++
 		return &bot.TooManyRequestsError{RetryAfter: 1}
 	})
-	if !errors.Is(err, context.Canceled) || attempts != 1 {
+	if !errors.Is(err, context.Canceled) || attempts != 0 {
 		t.Fatalf("cancelled retry: %d attempts, %v", attempts, err)
 	}
 }
@@ -6526,5 +6529,826 @@ func TestPendingDeletionIsRemovedWhenSessionIsDeleted(t *testing.T) {
 	manager.InvalidateSession("group", "session")
 	if manager.HasReplacement(key, state.FlowID) {
 		t.Fatal("deletion retained a pending replacement for the deleted session")
+	}
+}
+
+func TestTelegramErrorInterpretationAndInputRetention(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		err        error
+		scope      errorScope
+		message    messageKey
+		invalidate bool
+	}{
+		{
+			name: "session missing",
+			err: &scheduling.Error{
+				Kind: scheduling.NotFound,
+			},
+			message:    msgSessionUnavailable,
+			invalidate: true,
+		},
+		{
+			name: "session forbidden",
+			err: &scheduling.Error{
+				Kind: scheduling.Forbidden,
+			},
+			message:    msgSessionUnavailable,
+			invalidate: true,
+		},
+		{
+			name: "invalid input",
+			err: &scheduling.Error{
+				Kind: scheduling.InvalidInput,
+			},
+			message: msgInvalidInput,
+		},
+		{
+			name: "closed session",
+			err: &scheduling.Error{
+				Kind: scheduling.InvalidState,
+			},
+			message:    msgSessionClosed,
+			invalidate: true,
+		},
+		{
+			name: "conflict",
+			err: &scheduling.Error{
+				Kind: scheduling.Conflict,
+			},
+			message: msgSessionConflict,
+		},
+		{
+			name: "internal failure",
+			err: &scheduling.Error{
+				Kind: scheduling.Internal,
+			},
+			message: msgActionFailed,
+		},
+		{
+			name:    "expired input",
+			err:     ErrInputExpired,
+			message: msgFlowUnavailable,
+		},
+		{
+			name:       "stale session lookup",
+			err:        errSessionNotAvailable,
+			message:    msgSessionUnavailable,
+			invalidate: true,
+		},
+		{
+			name:    "invalid callback",
+			err:     errInvalidCallback,
+			message: msgActionUnavailable,
+		},
+		{
+			name:    "group membership",
+			err:     ErrGroupMembershipRequired,
+			scope:   accessError,
+			message: msgMembershipRequired,
+		},
+		{
+			name:    "unverified authorization",
+			err:     fmt.Errorf("%w: %w", ErrAuthorizationUnavailable, bot.ErrorForbidden),
+			scope:   accessError,
+			message: msgAccessUnavailable,
+		},
+		{
+			name:    "past slot",
+			err:     ErrPastAvailabilitySlot,
+			message: msgAvailabilityPast,
+		},
+		{
+			name:    "cancelled work",
+			err:     context.Canceled,
+			message: msgActionFailed,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			for _, language := range []Language{LanguageEnglish, LanguageKorean} {
+				if got := errorMessage(language, testCase.scope, testCase.err); got != message(language, testCase.message) {
+					t.Fatalf("message = %q", got)
+				}
+			}
+
+			if invalidatesFlow(flowAvailability, testCase.err) != testCase.invalidate {
+				t.Fatal("incorrect input invalidation decision")
+			}
+		})
+	}
+
+	conflict := &scheduling.Error{
+		Kind: scheduling.Conflict,
+	}
+	if !invalidatesFlow(flowCreate, conflict) || invalidatesFlow(flowRename, conflict) {
+		t.Fatal("creation conflict did not use the operation-specific policy")
+	}
+}
+
+func TestTelegramErrorsLogOnceWithoutSensitiveDetails(t *testing.T) {
+	var output bytes.Buffer
+	runtime := &Runtime{
+		logger: slog.New(slog.NewTextHandler(&output, nil)),
+	}
+	group := ChatGroup{
+		GroupID:  "group",
+		Language: LanguageEnglish,
+	}
+	secret := "token-and-personal-data"
+	err := fmt.Errorf("transport failure: %s", secret)
+	if got := runtime.errorResponse(group, flowConfirm, operationError, err); got != message(LanguageEnglish, msgActionFailed) {
+		t.Fatalf("unexpected user response: %s", got)
+	}
+
+	logText := output.String()
+	if strings.Contains(logText, secret) || !strings.Contains(logText, "group_id=group") ||
+		!strings.Contains(logText, "operation=confirm") || strings.Count(logText, "telegram request failed") != 1 {
+		t.Fatalf("unsafe or insufficient error log: %q", logText)
+	}
+
+	output.Reset()
+	_ = runtime.errorResponse(group, flowRename, operationError, &scheduling.Error{
+		Kind: scheduling.NotFound,
+	})
+	_ = runtime.errorResponse(group, flowRename, operationError, context.Canceled)
+	if output.Len() != 0 {
+		t.Fatal("expected or cancelled requests produced unexpected failure logs")
+	}
+}
+
+func TestTelegramReadRetriesTransientFailuresOnly(t *testing.T) {
+	attempts := 0
+	err := retryTelegramRead(context.Background(), func() error {
+		attempts++
+		if attempts == 1 {
+			return &net.DNSError{
+				Err:       "timeout",
+				IsTimeout: true,
+			}
+		}
+		return nil
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("transient read: %d attempts, %v", attempts, err)
+	}
+
+	attempts = 0
+	err = retryTelegramRead(context.Background(), func() error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("error response from telegram for method getChatMember, 503 unavailable")
+		}
+
+		return nil
+	})
+	if err != nil || attempts != 2 {
+		t.Fatalf("server failure: %d attempts, %v", attempts, err)
+	}
+
+	attempts = 0
+	err = retryTelegramRead(context.Background(), func() error {
+		attempts++
+		return &net.DNSError{
+			Err:       "timeout",
+			IsTimeout: true,
+		}
+	})
+	if err == nil || attempts != 3 {
+		t.Fatalf("transient read was not bounded: %d attempts, %v", attempts, err)
+	}
+
+	attempts = 0
+	err = retryTelegramRead(context.Background(), func() error {
+		attempts++
+		return bot.ErrorForbidden
+	})
+	if !errors.Is(err, bot.ErrorForbidden) || attempts != 1 {
+		t.Fatalf("permanent read: %d attempts, %v", attempts, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	attempts = 0
+	err = retryTelegramRead(ctx, func() error {
+		attempts++
+		return &bot.TooManyRequestsError{
+			RetryAfter: 1,
+		}
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || attempts != 1 {
+		t.Fatalf("rate limit did not respect cancellation: %d attempts, %v", attempts, err)
+	}
+
+	attempts = 0
+	err = retryRateLimit(context.Background(), func() error {
+		attempts++
+		return &net.DNSError{
+			Err:       "timeout",
+			IsTimeout: true,
+		}
+	})
+	if err == nil || attempts != 1 {
+		t.Fatal("uncertain message delivery was retried")
+	}
+}
+
+func TestMembershipLossClearsOnlyRequestersInput(t *testing.T) {
+	for _, request := range []string{"command", "callback", "reply"} {
+		runtime, _, _, key, callback := availabilityTestRuntime(t)
+		other := InputKey{
+			GroupID: key.GroupID,
+			UserID:  "telegram:21",
+		}
+		for _, inputKey := range []InputKey{key, other} {
+			if _, err := runtime.inputs.Start(inputKey, InputState{
+				Operation:       flowCreate,
+				PromptMessageID: 10,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		lookup := runtime.authorizer.members.(*testMemberLookup)
+		lookup.members[20] = testMember(models.ChatMemberTypeLeft, false)
+		switch request {
+		case "callback":
+			callback.CallbackQuery.Data = "menu"
+			runtime.handleUpdate(context.Background(), key.GroupID, callback)
+		case "command":
+			update := testGroupMessage(-10, 20)
+			update.Message.Text = "/menu"
+			runtime.handleUpdate(context.Background(), key.GroupID, update)
+		case "reply":
+			update := testGroupMessage(-10, 20)
+			update.Message.Text = "reply"
+			update.Message.ReplyToMessage = &models.Message{
+				ID: 10,
+			}
+			runtime.handleUpdate(context.Background(), key.GroupID, update)
+		}
+
+		if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+			t.Fatal("departed requester's input was retained")
+		}
+		if _, err := runtime.inputs.Get(other); err != nil {
+			t.Fatal("another user's input was cleared")
+		}
+	}
+}
+
+type drainingTestPoller struct {
+	polling chan struct{}
+}
+
+func (poller *drainingTestPoller) getUpdates(ctx context.Context, offset int64) ([]json.RawMessage, error) {
+	if offset == 0 {
+		return []json.RawMessage{
+			json.RawMessage(`{"update_id":1,"message":{"message_id":1,"chat":{"id":42,"type":"private"},"text":"/start"}}`),
+			json.RawMessage(`{"update_id":2,"message":{"message_id":2,"chat":{"id":43,"type":"private"},"text":"/start"}}`),
+		}, nil
+	}
+
+	close(poller.polling)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+type drainingTestMessenger struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (messenger *drainingTestMessenger) SendMessage(ctx context.Context, _ *bot.SendMessageParams) (*models.Message, error) {
+	messenger.started <- struct{}{}
+	select {
+	case <-messenger.release:
+		return &models.Message{
+			ID: 1,
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (*drainingTestMessenger) AnswerCallbackQuery(context.Context, *bot.AnswerCallbackQueryParams) (bool, error) {
+	return true, nil
+}
+
+func (*drainingTestMessenger) EditMessageText(context.Context, *bot.EditMessageTextParams) (*models.Message, error) {
+	return &models.Message{}, nil
+}
+
+func TestRuntimeShutdownDrainsWorkAndClearsTemporaryState(t *testing.T) {
+	repository := &recoveryTestRepository{}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	poller := &drainingTestPoller{
+		polling: make(chan struct{}),
+	}
+	messenger := &drainingTestMessenger{
+		started: make(chan struct{}, 2),
+		release: make(chan struct{}),
+	}
+	inputs := NewInputStateManager()
+	key := InputKey{
+		GroupID: "group",
+		UserID:  "user",
+	}
+	if _, err := inputs.Start(key, InputState{
+		Operation: flowCreate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	names := newDisplayNameCache(nil)
+	names.store(displayNameKey{
+		groupID: "group",
+		userID:  "user",
+	}, "Name", displayNameLifetime)
+	runtime := &Runtime{
+		inputs:       inputs,
+		displayNames: names,
+		poller:       poller,
+		scheduling:   service,
+		messenger:    messenger,
+		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		authorizer: &authorizer{
+			botID: 1,
+		},
+		getMe: testBotIdentity,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var release sync.Once
+	t.Cleanup(func() {
+		cancel()
+		release.Do(func() { close(messenger.release) })
+	})
+
+	result := make(chan error, 1)
+	go func() { result <- runtime.Run(ctx) }()
+	for index := 0; index < 2; index++ {
+		select {
+		case <-messenger.started:
+		case <-time.After(time.Second):
+			t.Fatal("accepted work did not begin")
+		}
+	}
+
+	select {
+	case <-poller.polling:
+	case <-time.After(time.Second):
+		t.Fatal("polling did not resume after admitting the batch")
+	}
+
+	cancel()
+	select {
+	case err := <-result:
+		t.Fatalf("runtime returned before accepted work finished: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	release.Do(func() { close(messenger.release) })
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("runtime shutdown failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not finish after work drained")
+	}
+
+	if _, err := inputs.Get(key); !errors.Is(err, ErrInputNotFound) || len(names.entries) != 0 ||
+		runtime.lastUpdate != nil || runtime.recovery != nil {
+		t.Fatal("shutdown retained temporary runtime state")
+	}
+}
+
+func TestExecutorWaitsForWorkerAfterShutdownDeadline(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	var releaseWorker sync.Once
+	t.Cleanup(func() {
+		releaseWorker.Do(func() { close(release) })
+	})
+
+	executor := newUpdateExecutor(1, 2, 2, func(ctx context.Context, _ string, _ *models.Update) {
+		close(started)
+		<-ctx.Done()
+		close(cancelled)
+		<-release
+	})
+
+	if err := executor.submit(context.Background(), "group", &models.Update{
+		ID: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := executor.submit(context.Background(), "group", &models.Update{
+		ID: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- executor.shutdown(ctx) }()
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("running work was not cancelled after the deadline")
+	}
+
+	select {
+	case err := <-result:
+		t.Fatalf("shutdown returned before the worker stopped: %v", err)
+	default:
+	}
+
+	releaseWorker.Do(func() { close(release) })
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after the worker stopped")
+	}
+}
+
+type delayedRecoveryRepository struct {
+	*recoveryTestRepository
+	started   chan struct{}
+	cancelled chan struct{}
+	release   chan struct{}
+}
+
+func (repository *delayedRecoveryRepository) FindOpenSessionRecoveryTargets(
+	ctx context.Context,
+) ([]scheduling.OpenSessionRecoveryTarget, error) {
+	close(repository.started)
+	<-ctx.Done()
+	close(repository.cancelled)
+	<-repository.release
+	return nil, ctx.Err()
+}
+
+func TestRuntimeWaitsForRecoveryBeforeReturning(t *testing.T) {
+	repository := &delayedRecoveryRepository{
+		recoveryTestRepository: &recoveryTestRepository{},
+		started:                make(chan struct{}),
+		cancelled:              make(chan struct{}),
+		release:                make(chan struct{}),
+	}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "session" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	poller := &startupTestPoller{
+		started: make(chan struct{}),
+	}
+	runtime := &Runtime{
+		poller:     poller,
+		scheduling: service,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		authorizer: &authorizer{
+			botID: 1,
+		},
+		getMe: testBotIdentity,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var release sync.Once
+	t.Cleanup(func() {
+		cancel()
+		release.Do(func() { close(repository.release) })
+	})
+
+	result := make(chan error, 1)
+	go func() { result <- runtime.Run(ctx) }()
+	select {
+	case <-repository.started:
+	case <-time.After(time.Second):
+		t.Fatal("recovery did not start")
+	}
+
+	cancel()
+	select {
+	case <-repository.cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("recovery did not receive shutdown cancellation")
+	}
+
+	select {
+	case err := <-result:
+		t.Fatalf("runtime returned before recovery stopped: %v", err)
+	default:
+	}
+
+	release.Do(func() { close(repository.release) })
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("runtime shutdown failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not wait for recovery to stop")
+	}
+}
+
+func TestRuntimeStartupCancellationClearsInput(t *testing.T) {
+	inputs := NewInputStateManager()
+	key := InputKey{
+		GroupID: "group",
+		UserID:  "user",
+	}
+	_, err := inputs.Start(key, InputState{
+		Operation: flowCreate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runtime := &Runtime{
+		inputs: inputs,
+		authorizer: &authorizer{
+			botID: 1,
+		},
+		getMe: func(ctx context.Context) (*models.BotFullInfo, error) {
+			return nil, ctx.Err()
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := runtime.Run(ctx); err != nil {
+		t.Fatalf("cancelled startup returned an error: %v", err)
+	}
+	if _, err := inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
+		t.Fatal("cancelled startup retained temporary input")
+	}
+
+	deadlineContext, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stop()
+	if err := runtime.Run(deadlineContext); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("startup deadline was not propagated: %v", err)
+	}
+}
+
+type failingPollingTransport struct {
+	err error
+}
+
+func (transport *failingPollingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, transport.err
+}
+
+func TestPollingTimeoutDoesNotExposeToken(t *testing.T) {
+	secret := "sensitive-token"
+	poller := &updatePoller{
+		client: &http.Client{
+			Transport: &failingPollingTransport{
+				err: &net.DNSError{
+					Err:       "timeout",
+					IsTimeout: true,
+				},
+			},
+		},
+		endpoint: "https://example.invalid/bot" + secret + "/getUpdates",
+	}
+
+	_, err := poller.getUpdates(context.Background(), 0)
+	if !errors.Is(err, context.DeadlineExceeded) || failureClass(err) != "timeout" ||
+		strings.Contains(err.Error(), secret) {
+		t.Fatalf("unsafe or unclassified polling timeout: %v", err)
+	}
+}
+
+func TestInvalidCallbackDoesNotInvalidateInput(t *testing.T) {
+	runtime, _, messenger, key, callback := availabilityTestRuntime(t)
+	state, err := runtime.inputs.Start(key, InputState{
+		Operation: flowRename,
+		SessionID: "session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runtime.invalidateFailedFlow(key, state, errInvalidCallback)
+	callback.CallbackQuery.Data = "invalid:callback"
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+
+	remaining, err := runtime.inputs.Get(key)
+	if err != nil || remaining.FlowID != state.FlowID ||
+		messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgActionUnavailable) {
+		t.Fatal("a rejected callback invalidated the active input")
+	}
+}
+
+func TestDiagnosticLogsDistinguishInternalAndExternalFailures(t *testing.T) {
+	var output bytes.Buffer
+	runtime := &Runtime{
+		logger: slog.New(slog.NewTextHandler(&output, nil)),
+	}
+	group := ChatGroup{
+		GroupID:  "group",
+		Language: LanguageEnglish,
+	}
+	secret := "private-token-and-title"
+	repositoryError := &scheduling.Error{
+		Kind:    scheduling.Internal,
+		Op:      "Repository.Update",
+		Message: "transaction failed",
+		Cause:   errors.New(secret),
+	}
+	internal := &scheduling.Error{
+		Kind:    scheduling.Internal,
+		Op:      "Service.ConfirmSession",
+		Message: "session repository failed",
+		Cause:   repositoryError,
+	}
+
+	_ = runtime.errorResponse(group, flowConfirm, operationError, internal)
+	logText := output.String()
+	if !strings.Contains(logText, "level=ERROR") ||
+		!strings.Contains(logText, "Service.ConfirmSession") ||
+		!strings.Contains(logText, "Repository.Update") ||
+		!strings.Contains(logText, "transaction failed") ||
+		strings.Contains(logText, secret) {
+		t.Fatalf("internal diagnostics lost context or exposed data: %q", logText)
+	}
+
+	output.Reset()
+	external := fmt.Errorf("%w: %w", ErrAuthorizationUnavailable, context.DeadlineExceeded)
+	_ = runtime.errorResponse(group, "authorization", accessError, external)
+	if logText := output.String(); !strings.Contains(logText, "level=WARN") ||
+		!strings.Contains(logText, "timeout") {
+		t.Fatalf("transient external failure used the wrong log level: %q", logText)
+	}
+
+	output.Reset()
+	unknownKind := &scheduling.Error{
+		Kind: scheduling.ErrorKind(secret),
+	}
+	_ = runtime.errorResponse(group, flowConfirm, operationError, unknownKind)
+	if strings.Contains(output.String(), secret) || !strings.Contains(output.String(), "scheduling:unknown") {
+		t.Fatal("an unrecognized error kind was not safely classified")
+	}
+
+	output.Reset()
+	newOperation := &scheduling.Error{
+		Kind:    scheduling.Internal,
+		Op:      "Service.RenamedOperation",
+		Message: "new safe diagnostic stage",
+		Cause:   errors.New(secret),
+	}
+	_ = runtime.errorResponse(group, flowConfirm, operationError, newOperation)
+	if logText := output.String(); !strings.Contains(logText, "Service.RenamedOperation") ||
+		!strings.Contains(logText, "new safe diagnostic stage") ||
+		strings.Contains(logText, secret) {
+		t.Fatalf("scheduling diagnostics were missing or unsafe: %q", logText)
+	}
+
+	output.Reset()
+	repeatedText := &scheduling.Error{
+		Kind:    scheduling.Internal,
+		Op:      "Service.Update",
+		Message: "transaction failed",
+		Cause:   errors.New("failed"),
+	}
+	_ = runtime.errorResponse(group, flowConfirm, operationError, repeatedText)
+	if !strings.Contains(output.String(), "transaction failed") {
+		t.Fatal("code-defined diagnostic message was omitted")
+	}
+
+	output.Reset()
+	telegramError := fmt.Errorf("%w: %w", errTelegramDelivery, &scheduling.Error{
+		Kind:    scheduling.Internal,
+		Op:      "Service." + secret,
+		Message: secret,
+		Cause:   errors.New("external failure"),
+	})
+	logFailure(runtime.logger, "telegram delivery failed", telegramError, false)
+	if strings.Contains(output.String(), secret) {
+		t.Fatal("Telegram API failure exposed untrusted diagnostic text")
+	}
+
+	output.Reset()
+	telegramAPIError := fmt.Errorf("https://api.example/bot%s: %w", secret, bot.ErrorForbidden)
+	logFailure(runtime.logger, "telegram lookup failed", telegramAPIError, false)
+	if strings.Contains(output.String(), secret) || !strings.Contains(output.String(), "telegram:forbidden") {
+		t.Fatal("Telegram API error context was not safely handled")
+	}
+
+	output.Reset()
+	urlError := &url.Error{
+		Op:  "Post",
+		URL: secret,
+		Err: errors.New("network failure"),
+	}
+	logFailure(runtime.logger, "telegram request failed", urlError, false)
+	if strings.Contains(output.String(), secret) {
+		t.Fatal("network error exposed its request URL")
+	}
+
+	output.Reset()
+	cause := fmt.Errorf("read telegram group: %w", errors.New(secret))
+	repository := fmt.Errorf("%w: %w: %w", ErrAuthorizationUnavailable, errChatRepositoryFailure, cause)
+	_ = runtime.errorResponse(group, "authorization", accessError, repository)
+	if logText := output.String(); !strings.Contains(logText, "level=ERROR") ||
+		!strings.Contains(logText, "repository:chat") ||
+		strings.Contains(logText, "read telegram group") || strings.Contains(logText, secret) {
+		t.Fatalf("repository failure was not safely classified: %q", logText)
+	}
+}
+
+type deadlineMemberLookup struct {
+	members   map[int64]*models.ChatMember
+	deadlines []time.Time
+	err       error
+}
+
+func (lookup *deadlineMemberLookup) GetChatMember(
+	ctx context.Context,
+	params *bot.GetChatMemberParams,
+) (*models.ChatMember, error) {
+	deadline, _ := ctx.Deadline()
+	lookup.deadlines = append(lookup.deadlines, deadline)
+	if lookup.err != nil {
+		return nil, lookup.err
+	}
+
+	return lookup.members[params.UserID], nil
+}
+
+func TestTelegramLookupBudgetsAndDisplayNameFallback(t *testing.T) {
+	lookup := &deadlineMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-10: {
+				GroupID:       "telegram:-10",
+				CurrentChatID: -10,
+			},
+		},
+	}
+	authorization := &authorizer{
+		chats:   chats,
+		members: lookup,
+		botID:   1,
+	}
+	started := time.Now()
+	_, err := authorization.authorize(context.Background(), testGroupMessage(-10, 20), false)
+	if err != nil || len(lookup.deadlines) != 2 || !lookup.deadlines[0].Equal(lookup.deadlines[1]) ||
+		lookup.deadlines[0].After(started.Add(authorizationLookupBudget+100*time.Millisecond)) {
+		t.Fatal("authorization lookups did not share a bounded deadline")
+	}
+
+	nameLookup := &deadlineMemberLookup{
+		err: &bot.TooManyRequestsError{
+			RetryAfter: 30,
+		},
+	}
+	cache := newDisplayNameCache(nameLookup)
+	group := ChatGroup{
+		GroupID:       "telegram:-10",
+		CurrentChatID: -10,
+	}
+	started = time.Now()
+	name := cache.resolve(context.Background(), group, "telegram:20")
+	if name != "telegram:20" || len(nameLookup.deadlines) != 1 ||
+		nameLookup.deadlines[0].After(started.Add(displayNameLookupBudget+100*time.Millisecond)) {
+		t.Fatal("display name lookup did not use a single short-budget attempt")
+	}
+
+	_ = cache.resolve(context.Background(), group, "telegram:20")
+	if len(nameLookup.deadlines) != 1 {
+		t.Fatal("failed display name lookup was retried before its cache expired")
+	}
+
+	rateLimited := &deadlineMemberLookup{
+		err: &bot.TooManyRequestsError{
+			RetryAfter: 30,
+		},
+	}
+	authorization.members = rateLimited
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err = authorization.getMember(ctx, -10, 20)
+	if !errors.Is(err, ErrAuthorizationUnavailable) || !errors.Is(err, context.DeadlineExceeded) ||
+		len(rateLimited.deadlines) != 1 {
+		t.Fatal("rate-limited lookup exceeded its caller's deadline or retried early")
 	}
 }

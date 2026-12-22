@@ -1,18 +1,10 @@
 package telegram
 
 import (
-	"errors"
 	"fmt"
 	"time"
 
 	"github.com/hekoh99/sync-up/internal/scheduling"
-)
-
-var (
-	ErrEmptyAvailabilitySelection = errors.New("availability selection is empty")
-	ErrAvailabilityRangeNotFound  = errors.New("availability range is not in the editor")
-	ErrInvalidAvailabilitySlot    = errors.New("invalid availability slot")
-	ErrPastAvailabilitySlot       = errors.New("cannot add a slot that has already started")
 )
 
 // SlotSelection describes how much of a slot is present in the editor.

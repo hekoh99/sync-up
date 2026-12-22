@@ -3,22 +3,12 @@ package telegram
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"strings"
 	"sync"
 	"time"
 )
 
 const inputStateTimeout = 30 * time.Minute
-
-var (
-	ErrInputAlreadyActive = errors.New("an input flow is already active")
-	ErrInputNotFound      = errors.New("input flow is missing or expired")
-	ErrInputExpired       = errors.New("input flow has expired")
-	ErrInputOutdated      = errors.New("input flow is outdated")
-	ErrInputReplyMismatch = errors.New("reply does not match the active prompt")
-	ErrInvalidInputState  = errors.New("invalid input state")
-)
 
 // InputKey identifies one user's input in a group.
 type InputKey struct {
@@ -66,6 +56,15 @@ func NewInputStateManager() *InputStateManager {
 		replacements: make(map[InputKey]inputReplacement),
 		now:          time.Now,
 	}
+}
+
+// Clear discards all temporary input after the runtime has stopped its workers.
+func (manager *InputStateManager) Clear() {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	clear(manager.states)
+	clear(manager.replacements)
 }
 
 // Start creates a flow only when none is active. ErrInputAlreadyActive lets

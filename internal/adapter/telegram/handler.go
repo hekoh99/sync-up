@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -20,13 +21,23 @@ func (runtime *Runtime) requestAccess(
 ) (ChatGroup, authorizedMember, error) {
 	group, err := runtime.chats.FindByGroupID(ctx, groupID)
 	if err != nil {
-		return group, authorizedMember{}, ErrAuthorizationUnavailable
+		return group, authorizedMember{}, fmt.Errorf("%w: %w: %w", ErrAuthorizationUnavailable, errChatRepositoryFailure, err)
 	}
 
 	member, err := runtime.authorizer.authorize(ctx, update, adminRequired)
 	if err != nil {
 		if errors.Is(err, ErrBotAdminRequired) {
 			runtime.recovery.setStatus(groupID, recoveryBlocked)
+		}
+		if errors.Is(err, ErrGroupMembershipRequired) && runtime.inputs != nil {
+			_, sender, identityError := requestIdentity(update)
+			if identityError == nil {
+				key := InputKey{
+					GroupID: groupID,
+					UserID:  "telegram:" + strconv.FormatInt(sender.ID, 10),
+				}
+				runtime.inputs.ClearUser(key)
+			}
 		}
 
 		return group, authorizedMember{}, err
@@ -48,25 +59,6 @@ func (runtime *Runtime) requestAccess(
 	return group, member, nil
 }
 
-var errGroupNotReady = errors.New("group recovery is incomplete")
-
-func requestError(language Language, err error) string {
-	switch {
-	case errors.Is(err, errGroupNotReady):
-		return message(language, msgGroupNotReady)
-	case errors.Is(err, ErrBotAdminRequired):
-		return message(language, msgBotAdminRequired)
-	case errors.Is(err, ErrIdentityUnavailable):
-		return message(language, msgIdentityUnavailable)
-	case errors.Is(err, ErrGroupMembershipRequired):
-		return message(language, msgMembershipRequired)
-	case errors.Is(err, ErrGroupAdminRequired):
-		return message(language, msgAdminRequired)
-	default:
-		return message(language, msgAccessUnavailable)
-	}
-}
-
 func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, update *models.Update) {
 	command := runtime.messageCommand(update.Message.Text)
 	if !supportedCommand(command) {
@@ -76,7 +68,8 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 	adminRequired := command == "language" || command == "notifications"
 	group, member, err := runtime.requestAccess(ctx, groupID, update, adminRequired)
 	if err != nil {
-		runtime.sendRequested(ctx, group, update.Message.Chat.ID, requestError(group.Language, err), nil)
+		response := runtime.errorResponse(group, "authorization", accessError, err)
+		runtime.sendRequested(ctx, group, update.Message.Chat.ID, response, nil)
 		return
 	}
 
@@ -119,14 +112,14 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 
 	view, err := runtime.mainMenu(ctx, group)
 	if err != nil {
-		runtime.logger.Warn("telegram menu retrieval failed", "group_id", groupID, "error", err)
-		runtime.sendRequested(ctx, group, member.ChatID, actionError(group.Language), nil)
+		response := runtime.errorResponse(group, "main_menu", operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
 	if !validKeyboard(view.keyboard) {
-		runtime.logger.Warn("telegram menu contains an invalid callback", "group_id", groupID)
-		runtime.sendRequested(ctx, group, member.ChatID, actionError(group.Language), nil)
+		runtime.logger.Error("telegram menu contains an invalid callback", "group_id", groupID)
+		runtime.sendRequested(ctx, group, member.ChatID, message(group.Language, msgActionFailed), nil)
 		return
 	}
 
@@ -141,8 +134,8 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 	callback := update.CallbackQuery
 	response := ""
 	defer func() {
-		if err := runtime.answerCallback(ctx, callback.ID, response); err != nil {
-			runtime.logger.Warn("telegram callback acknowledgement failed")
+		if err := runtime.answerCallback(ctx, callback.ID, response); err != nil && !errors.Is(err, context.Canceled) {
+			logFailure(runtime.logger, "telegram callback acknowledgement failed", err, true)
 		}
 	}()
 
@@ -155,7 +148,7 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 	adminRequired := strings.HasPrefix(callback.Data, "settings:")
 	group, member, err := runtime.requestAccess(ctx, groupID, update, adminRequired)
 	if err != nil {
-		response = requestError(group.Language, err)
+		response = runtime.errorResponse(group, "authorization", accessError, err)
 		return
 	}
 
@@ -255,26 +248,25 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 	}
 
 	if err != nil {
-		if errors.Is(err, errInvalidCallback) {
-			response = message(group.Language, msgActionUnavailable)
-		} else if errors.Is(err, errSessionNotAvailable) {
-			response = message(group.Language, msgSessionUnavailable)
-		} else {
-			runtime.logger.Warn("telegram screen retrieval failed", "group_id", groupID, "error", err)
-			response = actionError(group.Language)
-		}
+		response = runtime.errorResponse(group, "screen", operationError, err)
 		return
 	}
 
 	if !validKeyboard(view.keyboard) {
-		runtime.logger.Warn("telegram screen contains an invalid callback", "group_id", groupID)
-		response = actionError(group.Language)
+		runtime.logger.Error("telegram screen contains an invalid callback", "group_id", groupID)
+		response = message(group.Language, msgActionFailed)
 		return
 	}
 
 	err = runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
-	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
-		runtime.logger.Warn("telegram screen update failed", "group_id", groupID)
+	messageUnchanged := false
+	if err != nil {
+		description := strings.ToLower(err.Error())
+		messageUnchanged = strings.Contains(description, "message is not modified")
+	}
+
+	if err != nil && !errors.Is(err, context.Canceled) && !messageUnchanged {
+		logFailure(runtime.logger, "telegram screen update failed", err, true, "group_id", groupID)
 		if updated {
 			language := group.Language
 			if len(parts) == 3 && parts[1] == "language" {
@@ -282,18 +274,9 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
 			}
 			response = message(language, msgSettingsSavedRefreshFailed)
 		} else {
-			response = actionError(group.Language)
+			response = message(group.Language, msgActionFailed)
 		}
 	}
-}
-
-var (
-	errInvalidCallback     = errors.New("invalid callback")
-	errSessionNotAvailable = errors.New("session unavailable")
-)
-
-func actionError(language Language) string {
-	return message(language, msgActionFailed)
 }
 
 func (runtime *Runtime) sendRequested(
@@ -319,8 +302,8 @@ func (runtime *Runtime) sendRequested(
 		})
 		return err
 	})
-	if err != nil {
-		runtime.logger.Warn("telegram requested response failed", "group_id", group.GroupID)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		logFailure(runtime.logger, "telegram requested response failed", err, true, "group_id", group.GroupID)
 	}
 }
 
@@ -377,8 +360,8 @@ func (runtime *Runtime) visibleSession(
 }
 
 func (runtime *Runtime) handlePrivateCommand(ctx context.Context, chatID int64) {
-	if err := runtime.sendGuidance(ctx, chatID); err != nil {
-		runtime.logger.Warn("telegram guidance delivery failed")
+	if err := runtime.sendGuidance(ctx, chatID); err != nil && !errors.Is(err, context.Canceled) {
+		logFailure(runtime.logger, "telegram guidance delivery failed", err, true)
 	}
 }
 
@@ -391,7 +374,7 @@ func (runtime *Runtime) sendGuidance(ctx context.Context, chatID int64) error {
 		return err
 	})
 	if err != nil {
-		return errors.New("telegram guidance delivery failed")
+		return fmt.Errorf("telegram guidance delivery failed: %w", err)
 	}
 	return nil
 }
@@ -405,7 +388,7 @@ func (runtime *Runtime) answerCallback(ctx context.Context, callbackID, message 
 		return err
 	})
 	if err != nil {
-		return errors.New("telegram callback acknowledgement failed")
+		return fmt.Errorf("telegram callback acknowledgement failed: %w", err)
 	}
 
 	return nil
@@ -464,7 +447,7 @@ func (runtime *Runtime) editScreen(ctx context.Context, group ChatGroup, message
 		keyboard = [][]models.InlineKeyboardButton{}
 	}
 
-	return retryRateLimit(ctx, func() error {
+	err := retryRateLimit(ctx, func() error {
 		_, err := runtime.messenger.EditMessageText(ctx, &bot.EditMessageTextParams{
 			ChatID:    group.CurrentChatID,
 			MessageID: messageID,
@@ -476,4 +459,9 @@ func (runtime *Runtime) editScreen(ctx context.Context, group ChatGroup, message
 
 		return err
 	})
+	if err != nil {
+		return fmt.Errorf("%w: %w", errTelegramDelivery, err)
+	}
+
+	return nil
 }

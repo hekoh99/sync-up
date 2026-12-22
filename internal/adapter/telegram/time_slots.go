@@ -1,19 +1,12 @@
 package telegram
 
 import (
-	"errors"
 	"fmt"
 	"time"
 	_ "time/tzdata"
 )
 
 const timeSlotDuration = 30 * time.Minute
-
-var (
-	ErrInvalidLocalDate = errors.New("invalid local date")
-	ErrInvalidTimeZone  = errors.New("invalid IANA time zone")
-	ErrDateOutOfRange   = errors.New("date is outside the supported UTC storage range")
-)
 
 // LocalDate identifies a calendar date independently of a time zone.
 type LocalDate struct {

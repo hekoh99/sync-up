@@ -120,7 +120,7 @@ func (runtime *Runtime) handleMembership(
 	if err != nil {
 		runtime.recovery.setStatus(groupID, recoveryBlocked)
 		runtime.recovery.schedule(groupID)
-		runtime.logger.Warn("telegram departure handling failed", "group_id", groupID, "error", err)
+		logFailure(runtime.logger, "telegram departure handling failed", err, false, "group_id", groupID)
 		return
 	}
 	if removed {

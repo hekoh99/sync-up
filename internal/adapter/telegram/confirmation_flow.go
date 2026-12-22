@@ -13,8 +13,6 @@ import (
 
 const confirmationScreen = "confirmation"
 
-var errConfirmationOutdated = errors.New("common availability is outdated")
-
 type confirmationFlow struct {
 	revision   uint64
 	view       string
@@ -141,7 +139,9 @@ func (runtime *Runtime) resumeConfirmation(ctx context.Context, group ChatGroup,
 
 	if err := runtime.validateInputFlow(ctx, group.GroupID, member.UserID, flowConfirm, state.SessionID); err != nil {
 		runtime.invalidateFailedFlow(key, state, err)
-		runtime.sendRequested(ctx, group, member.ChatID, sessionFlowError(group.Language, err), nil)
+
+		response := runtime.errorResponse(group, flowConfirm, operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
@@ -160,12 +160,14 @@ func (runtime *Runtime) resumeConfirmation(ctx context.Context, group ChatGroup,
 		return flow, nil
 	})
 	if err != nil {
-		runtime.sendRequested(ctx, group, member.ChatID, actionError(group.Language), nil)
+		response := runtime.errorResponse(group, flowConfirm, operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
 	if err := runtime.sendConfirmationScreen(ctx, group, key, state); err != nil {
-		text := actionError(group.Language) + " " + message(group.Language, msgConfirmResume)
+		text := runtime.errorResponse(group, "confirmation_screen", operationError, err) + " " +
+			message(group.Language, msgConfirmResume)
 		runtime.sendRequested(ctx, group, member.ChatID, text, nil)
 	}
 }
@@ -214,7 +216,7 @@ func (runtime *Runtime) handleConfirmationCallback(
 	if err := runtime.validateInputFlow(ctx, group.GroupID, member.UserID, flowConfirm, state.SessionID); err != nil {
 		runtime.invalidateFailedFlow(key, state, err)
 
-		return sessionFlowError(group.Language, err)
+		return runtime.errorResponse(group, flowConfirm, operationError, err)
 	}
 
 	action := parts[3]
@@ -250,7 +252,9 @@ func (runtime *Runtime) handleConfirmationCallback(
 		minimum := 30 * time.Minute
 		refreshed, err = runtime.scheduling.GetCommonAvailability(ctx, state.SessionID, group.GroupID, &minimum)
 		if err != nil {
-			return sessionFlowError(group.Language, err)
+			runtime.invalidateFailedFlow(key, state, err)
+
+			return runtime.errorResponse(group, flowConfirm, operationError, err)
 		}
 
 		if !confirmationContained(refreshed, selected) {
@@ -259,7 +263,9 @@ func (runtime *Runtime) handleConfirmationCallback(
 
 		details, detailError := runtime.visibleSession(ctx, group, state.SessionID)
 		if detailError != nil {
-			return sessionFlowError(group.Language, detailError)
+			runtime.invalidateFailedFlow(key, state, detailError)
+
+			return runtime.errorResponse(group, flowConfirm, operationError, detailError)
 		}
 
 		refreshedTitle = details.Title
@@ -284,7 +290,7 @@ func (runtime *Runtime) handleConfirmationCallback(
 		return flow, nil
 	})
 	if err != nil {
-		return message(group.Language, msgFlowUnavailable)
+		return runtime.errorResponse(group, flowConfirm, operationError, err)
 	}
 
 	updated, err := runtime.confirmationSnapshot(key, state.FlowID)
@@ -294,7 +300,8 @@ func (runtime *Runtime) handleConfirmationCallback(
 
 	view := renderConfirmation(group, state.FlowID, updated)
 	if err := runtime.editScreen(ctx, group, callback.Message.Message.ID, view); err != nil {
-		return actionError(group.Language) + " " + message(group.Language, msgConfirmResume)
+		return runtime.errorResponse(group, "confirmation_screen", operationError, err) + " " +
+			message(group.Language, msgConfirmResume)
 	}
 
 	return ""
@@ -332,7 +339,7 @@ func (runtime *Runtime) rejectConfirmation(
 	}
 
 	if err := runtime.editScreen(ctx, group, messageID, view); err != nil {
-		runtime.logger.Warn("telegram outdated confirmation screen failed", "group_id", group.GroupID)
+		logFailure(runtime.logger, "telegram outdated confirmation screen failed", err, true, "group_id", group.GroupID)
 	}
 
 	return message(group.Language, msgConfirmOutdated)
@@ -360,7 +367,7 @@ func (runtime *Runtime) approveConfirmation(
 
 		runtime.invalidateFailedFlow(key, state, err)
 
-		return sessionFlowError(group.Language, err)
+		return runtime.errorResponse(group, flowConfirm, operationError, err)
 	}
 
 	runtime.inputs.InvalidateSessionOperations(
@@ -388,7 +395,7 @@ func (runtime *Runtime) showConfirmationResult(ctx context.Context, group ChatGr
 
 	details, err := runtime.scheduling.GetSession(ctx, sessionID, group.GroupID)
 	if err != nil {
-		runtime.logger.Warn("telegram confirmed session refresh failed", "group_id", group.GroupID, "error", err)
+		logFailure(runtime.logger, "telegram confirmed session refresh failed", err, false, "group_id", group.GroupID)
 	} else {
 		view = renderSessionDetail(group, details, -1, 0)
 		view.text = message(group.Language, msgConfirmCompleted, details.Title) + "\n\n" + view.text
@@ -396,7 +403,7 @@ func (runtime *Runtime) showConfirmationResult(ctx context.Context, group ChatGr
 
 	if group.NotificationMode == NotificationOff {
 		if err := runtime.editScreen(ctx, group, messageID, view); err != nil {
-			runtime.logger.Warn("telegram confirmation result update failed", "group_id", group.GroupID)
+			logFailure(runtime.logger, "telegram confirmation result update failed", err, true, "group_id", group.GroupID)
 		}
 		return
 	}

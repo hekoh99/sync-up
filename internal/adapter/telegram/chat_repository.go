@@ -2,7 +2,6 @@ package telegram
 
 import (
 	"context"
-	"errors"
 )
 
 type Language string
@@ -43,12 +42,6 @@ const (
 	NotificationDefault NotificationMode = "default"
 	NotificationSilent  NotificationMode = "silent"
 	NotificationOff     NotificationMode = "off"
-)
-
-var (
-	ErrChatNotFound        = errors.New("telegram group not found")
-	ErrChatMappingConflict = errors.New("telegram chat mapping conflict")
-	ErrInvalidChatSettings = errors.New("invalid telegram chat identity or settings")
 )
 
 // ChatGroup contains the stable Scheduling GroupID and current Telegram settings.

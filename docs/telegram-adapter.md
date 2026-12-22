@@ -1080,6 +1080,11 @@ The adapter:
 - Avoids unnecessary retries for permanent failures.
 - Accounts for possible duplicate messages when the result of a previous send request is uncertain.
 
+Authorization and startup lookups use bounded retries for transient transport
+and server failures. Display-name lookup makes one short attempt and falls back
+on failure. Message delivery retries explicit rate-limit rejections only; other
+delivery failures may have an uncertain outcome and are not retried.
+
 ### 20.3. Business Operations and Message Delivery
 
 Scheduling operation success and Telegram message delivery success are separate outcomes.
@@ -1121,6 +1126,9 @@ Logs should provide sufficient information to diagnose:
 - Runtime and shutdown issues.
 
 Bot Tokens and unnecessary personal information must not be logged.
+
+The Telegram Adapter may log code-defined Scheduling error operations and
+messages. It does not log raw causes or Telegram API error text.
 
 ### 21.4. Graceful Shutdown
 

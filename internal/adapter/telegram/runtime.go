@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -26,6 +27,7 @@ const (
 	defaultRecentUpdates = 1024
 	shutdownGrace        = 30 * time.Second
 	maxPollingFailures   = 5
+	startupLookupBudget  = 5 * time.Second
 )
 
 type telegramMessenger interface {
@@ -55,6 +57,7 @@ type Runtime struct {
 	usernames    []string
 	timeZones    *timezone.Searcher
 	displayNames *displayNameCache
+	httpClient   *http.Client
 }
 
 // NewRuntime prepares the bot. The database and its repositories
@@ -96,6 +99,7 @@ func NewRuntime(
 		getMe:        messenger.GetMe,
 		timeZones:    timeZones,
 		displayNames: newDisplayNameCache(messenger),
+		httpClient:   client,
 		poller:       &updatePoller{client: client, endpoint: "https://api.telegram.org/bot" + token + "/getUpdates"},
 		logger:       logger,
 	}, nil
@@ -104,9 +108,31 @@ func NewRuntime(
 // Run stops receiving on cancellation and allows accepted work to drain before
 // returning. The caller must close the shared database after Run returns.
 func (runtime *Runtime) Run(ctx context.Context) error {
-	identity, err := runtime.getMe(ctx)
-	if err != nil || identity == nil || identity.Username == "" ||
-		identity.ID != runtime.authorizer.botID {
+	defer runtime.clearState()
+	if runtime.httpClient != nil {
+		defer runtime.httpClient.CloseIdleConnections()
+	}
+
+	var identity *models.BotFullInfo
+	lookupContext, cancelLookup := context.WithTimeout(ctx, startupLookupBudget)
+	err := retryTelegramRead(lookupContext, func() error {
+		var identityError error
+		identity, identityError = runtime.getMe(lookupContext)
+		return identityError
+	})
+	cancelLookup()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		return fmt.Errorf("unable to verify telegram bot identity: %s", failureClass(err))
+	}
+
+	if identity == nil || identity.Username == "" || identity.ID != runtime.authorizer.botID {
 		return errors.New("unable to verify telegram bot identity")
 	}
 
@@ -141,13 +167,33 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 	shutdownError := executor.shutdown(shutdownContext)
 	runtime.recovery.workers.Wait()
 	if shutdownError != nil {
-		return fmt.Errorf("telegram shutdown: %w", shutdownError)
+		shutdownFailure := fmt.Errorf("telegram shutdown: %w", shutdownError)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return errors.Join(err, shutdownFailure)
+		}
+
+		return shutdownFailure
 	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
 
 	return err
+}
+
+func (runtime *Runtime) clearState() {
+	if runtime.inputs != nil {
+		runtime.inputs.Clear()
+	}
+
+	if runtime.displayNames != nil {
+		runtime.displayNames.clear()
+	}
+
+	runtime.updateMutex.Lock()
+	runtime.lastUpdate = nil
+	runtime.updateMutex.Unlock()
+	runtime.recovery = nil
 }
 
 func (runtime *Runtime) receive(ctx context.Context, executor *updateExecutor) error {
@@ -176,7 +222,7 @@ func (runtime *Runtime) receive(ctx context.Context, executor *updateExecutor) e
 				delay = apiError.retryAfter
 			}
 
-			runtime.logger.Warn("telegram polling failed; retrying", "attempt", failures)
+			logFailure(runtime.logger, "telegram polling failed; retrying", err, true, "attempt", failures)
 			if err := waitForRetry(ctx, delay); err != nil {
 				return err
 			}
@@ -290,12 +336,9 @@ func (runtime *Runtime) admitMigration(
 
 	group, err := runtime.chats.MigrateChat(ctx, oldChatID, newChatID)
 	if err != nil {
-		runtime.logger.Error(
-			"telegram migration mapping failed",
+		logFailure(runtime.logger, "telegram migration mapping failed", err, false,
 			"old_chat_id", oldChatID,
-			"new_chat_id", newChatID,
-			"error", err,
-		)
+			"new_chat_id", newChatID)
 		return err
 	}
 
@@ -416,6 +459,10 @@ func (runtime *Runtime) handleUpdate(ctx context.Context, groupID string, update
 // uncertain delivery outcome and are not retried.
 func retryRateLimit(ctx context.Context, action func() error) error {
 	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		err := action()
 		if err == nil {
 			return nil
@@ -429,6 +476,45 @@ func retryRateLimit(ctx context.Context, action func() error) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// Read-only Telegram calls can retry transient transport failures safely.
+func retryTelegramRead(ctx context.Context, action func() error) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		err := action()
+		if err == nil {
+			return nil
+		}
+
+		var rateLimit *bot.TooManyRequestsError
+		var networkError net.Error
+		var delay time.Duration
+		switch {
+		case errors.As(err, &rateLimit) && rateLimit.RetryAfter > 0:
+			delay = time.Duration(rateLimit.RetryAfter) * time.Second
+		case errors.Is(err, context.DeadlineExceeded) ||
+			(errors.As(err, &networkError) && (networkError.Timeout() || networkError.Temporary())):
+			delay = time.Duration(attempt+1) * 100 * time.Millisecond
+		case telegramServerFailure(err):
+			delay = time.Duration(attempt+1) * 100 * time.Millisecond
+		default:
+			return err
+		}
+
+		if attempt == 2 {
+			return err
+		}
+
+		if err := waitForRetry(ctx, delay); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 

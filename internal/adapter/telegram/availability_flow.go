@@ -222,7 +222,9 @@ func (runtime *Runtime) resumeAvailability(
 
 	if err := runtime.validateInputFlow(ctx, group.GroupID, member.UserID, flowAvailability, state.SessionID); err != nil {
 		runtime.invalidateFailedFlow(key, state, err)
-		runtime.sendRequested(ctx, group, member.ChatID, sessionFlowError(group.Language, err), nil)
+
+		response := runtime.errorResponse(group, flowAvailability, operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
@@ -243,12 +245,13 @@ func (runtime *Runtime) resumeAvailability(
 	})
 
 	if err != nil {
-		runtime.sendRequested(ctx, group, member.ChatID, actionError(group.Language), nil)
+		response := runtime.errorResponse(group, flowAvailability, operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
 	if err := runtime.sendAvailabilityScreen(ctx, group, key, state, user); err != nil {
-		runtime.sendRequested(ctx, group, member.ChatID, availabilityDeliveryError(group.Language), nil)
+		runtime.sendRequested(ctx, group, member.ChatID, runtime.availabilityDeliveryError(group, err), nil)
 	}
 }
 
@@ -266,7 +269,9 @@ func (runtime *Runtime) handleAvailabilityReply(
 
 	if err := runtime.validateInputFlow(ctx, group.GroupID, member.UserID, flowAvailability, state.SessionID); err != nil {
 		runtime.invalidateFailedFlow(key, state, err)
-		runtime.sendRequested(ctx, group, member.ChatID, sessionFlowError(group.Language, err), nil)
+
+		response := runtime.errorResponse(group, flowAvailability, operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
@@ -281,7 +286,8 @@ func (runtime *Runtime) handleAvailabilityReply(
 	switch state.Step {
 	case availabilityZoneInput:
 		if runtime.timeZones == nil {
-			runtime.sendRequested(ctx, group, member.ChatID, actionError(group.Language), nil)
+			response := runtime.errorResponse(group, flowAvailability, operationError, ErrInvalidInputState)
+			runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 			return
 		}
 
@@ -292,6 +298,12 @@ func (runtime *Runtime) handleAvailabilityReply(
 		}
 
 		results, err = runtime.timeZones.Search(update.Message.Text, string(language))
+		if err != nil {
+			response := runtime.errorResponse(group, flowAvailability, operationError, err)
+			runtime.sendRequested(ctx, group, member.ChatID, response, nil)
+			return
+		}
+
 		if err == nil && len(results) == 0 {
 			runtime.sendRequested(ctx, group, member.ChatID, message(group.Language, msgAvailabilityNoResults), nil)
 			return
@@ -316,7 +328,8 @@ func (runtime *Runtime) handleAvailabilityReply(
 	}
 
 	if err != nil {
-		runtime.sendRequested(ctx, group, member.ChatID, message(group.Language, msgAvailabilityUnavailableDate), nil)
+		response := runtime.errorResponse(group, flowAvailability, operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
@@ -344,12 +357,13 @@ func (runtime *Runtime) handleAvailabilityReply(
 	})
 
 	if err != nil {
-		runtime.sendRequested(ctx, group, member.ChatID, actionError(group.Language), nil)
+		response := runtime.errorResponse(group, flowAvailability, operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
 	if err := runtime.sendAvailabilityScreen(ctx, group, key, state, update.Message.From); err != nil {
-		runtime.sendRequested(ctx, group, member.ChatID, availabilityDeliveryError(group.Language), nil)
+		runtime.sendRequested(ctx, group, member.ChatID, runtime.availabilityDeliveryError(group, err), nil)
 	}
 }
 
@@ -388,7 +402,7 @@ func (runtime *Runtime) handleAvailabilityCallback(
 	if err := runtime.validateInputFlow(ctx, group.GroupID, member.UserID, flowAvailability, state.SessionID); err != nil {
 		runtime.invalidateFailedFlow(key, state, err)
 
-		return sessionFlowError(group.Language, err)
+		return runtime.errorResponse(group, flowAvailability, operationError, err)
 	}
 
 	action := parts[3]
@@ -466,7 +480,7 @@ func (runtime *Runtime) handleAvailabilityCallback(
 	if action == "calendar" && snapshot.zone != "" {
 		location, err := time.LoadLocation(snapshot.zone)
 		if err != nil {
-			return actionError(group.Language)
+			return runtime.errorResponse(group, flowAvailability, operationError, err)
 		}
 
 		now := time.Now()
@@ -486,11 +500,11 @@ func (runtime *Runtime) handleAvailabilityCallback(
 		selectedZone = snapshot.results[index].TimeZone
 
 		if selectedZone == "" || selectedZone == "Local" {
-			return actionError(group.Language)
+			return runtime.errorResponse(group, flowAvailability, operationError, ErrInvalidInputState)
 		}
 
 		if _, err := time.LoadLocation(selectedZone); err != nil {
-			return actionError(group.Language)
+			return runtime.errorResponse(group, flowAvailability, operationError, err)
 		}
 	}
 
@@ -633,21 +647,13 @@ func (runtime *Runtime) handleAvailabilityCallback(
 		if errors.Is(err, ErrPastAvailabilitySlot) {
 			err := runtime.refreshAvailabilityScreen(ctx, group, key, state, revision, callback.Message.Message.ID)
 			if err != nil {
-				return availabilityDeliveryError(group.Language)
+				return runtime.availabilityDeliveryError(group, err)
 			}
 
 			return message(group.Language, msgAvailabilityPast)
 		}
 
-		if errors.Is(err, ErrInvalidTimeZone) {
-			return message(group.Language, msgAvailabilityZoneRequired)
-		}
-
-		if errors.Is(err, ErrDateOutOfRange) {
-			return message(group.Language, msgAvailabilityUnavailableDate)
-		}
-
-		return message(group.Language, msgFlowUnavailable)
+		return runtime.errorResponse(group, flowAvailability, operationError, err)
 	}
 
 	updated, err := runtime.availabilitySnapshot(key, state.FlowID)
@@ -657,7 +663,7 @@ func (runtime *Runtime) handleAvailabilityCallback(
 
 	if updated.view == availabilityZoneInput || updated.view == availabilityDateInput {
 		if err := runtime.sendAvailabilityScreen(ctx, group, key, state, &callback.From); err != nil {
-			return availabilityDeliveryError(group.Language)
+			return runtime.availabilityDeliveryError(group, err)
 		}
 
 		return ""
@@ -666,14 +672,15 @@ func (runtime *Runtime) handleAvailabilityCallback(
 	view := renderAvailability(group, state.FlowID, updated)
 	err = runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
 	if err != nil {
-		return availabilityDeliveryError(group.Language)
+		return runtime.availabilityDeliveryError(group, err)
 	}
 
 	return ""
 }
 
-func availabilityDeliveryError(language Language) string {
-	return actionError(language) + " " + message(language, msgAvailabilityResumeHint)
+func (runtime *Runtime) availabilityDeliveryError(group ChatGroup, err error) string {
+	response := runtime.errorResponse(group, "availability_screen", operationError, err)
+	return response + " " + message(group.Language, msgAvailabilityResumeHint)
 }
 
 func (runtime *Runtime) refreshAvailabilityScreen(
@@ -775,7 +782,7 @@ func (runtime *Runtime) submitAvailability(
 
 	availability, err := scheduling.NewAvailability(snapshot.ranges)
 	if err != nil {
-		return actionError(group.Language)
+		return runtime.errorResponse(group, flowAvailability, operationError, err)
 	}
 
 	replaced, err := runtime.scheduling.SubmitAvailability(
@@ -795,7 +802,7 @@ func (runtime *Runtime) submitAvailability(
 
 		runtime.invalidateFailedFlow(key, state, err)
 
-		return sessionFlowError(group.Language, err)
+		return runtime.errorResponse(group, flowAvailability, operationError, err)
 	}
 
 	key := InputKey{
@@ -809,7 +816,7 @@ func (runtime *Runtime) submitAvailability(
 	}}
 	details, err := runtime.scheduling.GetSession(ctx, state.SessionID, group.GroupID)
 	if err != nil {
-		runtime.logger.Warn("telegram availability refresh failed", "group_id", group.GroupID, "error", err)
+		logFailure(runtime.logger, "telegram availability refresh failed", err, false, "group_id", group.GroupID)
 		text := textAvailabilityAcknowledgement(group.Language, replaced)
 
 		if replaced || group.NotificationMode == NotificationOff {
@@ -819,7 +826,8 @@ func (runtime *Runtime) submitAvailability(
 			}
 
 			if editError := runtime.editScreen(ctx, group, callback.Message.Message.ID, view); editError != nil {
-				runtime.logger.Warn("telegram availability result update failed", "group_id", group.GroupID)
+				logFailure(runtime.logger, "telegram availability result update failed", editError, true,
+					"group_id", group.GroupID)
 			}
 		} else {
 			runtime.sendMutationResponse(ctx, group, text, keyboard, true)
@@ -837,6 +845,10 @@ func (runtime *Runtime) submitAvailability(
 	current, err := runtime.scheduling.GetMyAvailability(ctx, state.SessionID, group.GroupID, member.UserID)
 	if err == nil && current != nil {
 		text += formatAvailabilityRanges(current.TimeZone, current.Ranges)
+	} else if err != nil {
+		logFailure(runtime.logger, "telegram availability result lookup failed", err, false, "group_id", group.GroupID)
+	} else {
+		runtime.logger.Warn("telegram availability result missing", "group_id", group.GroupID)
 	}
 
 	if replaced || group.NotificationMode == NotificationOff {
@@ -847,7 +859,7 @@ func (runtime *Runtime) submitAvailability(
 
 		err := runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
 		if err != nil {
-			runtime.logger.Warn("telegram availability result update failed", "group_id", group.GroupID)
+			logFailure(runtime.logger, "telegram availability result update failed", err, true, "group_id", group.GroupID)
 		}
 	} else {
 		runtime.sendMutationResponse(ctx, group, text, keyboard, true)

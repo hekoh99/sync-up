@@ -2,19 +2,12 @@ package telegram
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
-)
-
-var (
-	ErrIdentityUnavailable      = errors.New("telegram user identity is unavailable")
-	ErrBotAdminRequired         = errors.New("telegram bot administrator access is required")
-	ErrGroupMembershipRequired  = errors.New("current telegram group membership is required")
-	ErrGroupAdminRequired       = errors.New("telegram group administrator access is required")
-	ErrAuthorizationUnavailable = errors.New("telegram authorization could not be verified")
 )
 
 type chatMemberLookup interface {
@@ -35,6 +28,8 @@ type authorizer struct {
 	botID   int64
 }
 
+const authorizationLookupBudget = 5 * time.Second
+
 // authorize verifies actual sender identity, current group scope, the bot's
 // administrator status, and the sender's membership on every request.
 func (authorization *authorizer) authorize(
@@ -49,13 +44,16 @@ func (authorization *authorizer) authorize(
 
 	group, err := authorization.chats.FindByChatID(ctx, chat.ID)
 	if err != nil {
-		return authorizedMember{}, ErrAuthorizationUnavailable
+		return authorizedMember{}, fmt.Errorf("%w: %w: %w", ErrAuthorizationUnavailable, errChatRepositoryFailure, err)
 	}
 	if group.GroupID == "" || group.CurrentChatID >= 0 || authorization.botID <= 0 {
 		return authorizedMember{}, ErrAuthorizationUnavailable
 	}
 
-	botMember, err := authorization.getMember(ctx, group.CurrentChatID, authorization.botID)
+	lookupContext, cancel := context.WithTimeout(ctx, authorizationLookupBudget)
+	defer cancel()
+
+	botMember, err := authorization.getMember(lookupContext, group.CurrentChatID, authorization.botID)
 	if err != nil {
 		return authorizedMember{}, err
 	}
@@ -63,7 +61,7 @@ func (authorization *authorizer) authorize(
 		return authorizedMember{}, ErrBotAdminRequired
 	}
 
-	requester, err := authorization.getMember(ctx, group.CurrentChatID, sender.ID)
+	requester, err := authorization.getMember(lookupContext, group.CurrentChatID, sender.ID)
 	if err != nil {
 		return authorizedMember{}, err
 	}
@@ -85,17 +83,24 @@ func (authorization *authorizer) getMember(
 	ctx context.Context,
 	chatID, userID int64,
 ) (*models.ChatMember, error) {
+	lookupContext, cancel := context.WithTimeout(ctx, authorizationLookupBudget)
+	defer cancel()
+
 	var member *models.ChatMember
 
-	err := retryRateLimit(ctx, func() error {
+	err := retryTelegramRead(lookupContext, func() error {
 		var lookupError error
-		member, lookupError = authorization.members.GetChatMember(ctx, &bot.GetChatMemberParams{
+		member, lookupError = authorization.members.GetChatMember(lookupContext, &bot.GetChatMemberParams{
 			ChatID: chatID,
 			UserID: userID,
 		})
 		return lookupError
 	})
-	if err != nil || !validChatMember(member) {
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAuthorizationUnavailable, err)
+	}
+
+	if !validChatMember(member) {
 		return nil, ErrAuthorizationUnavailable
 	}
 

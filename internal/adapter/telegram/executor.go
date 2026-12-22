@@ -2,13 +2,10 @@ package telegram
 
 import (
 	"context"
-	"errors"
 	"sync"
 
 	"github.com/go-telegram/bot/models"
 )
-
-var ErrExecutorStopped = errors.New("telegram executor stopped")
 
 type groupWork struct {
 	update *models.Update

@@ -8,7 +8,6 @@ import (
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
-	"github.com/hekoh99/sync-up/internal/scheduling"
 )
 
 const (
@@ -22,8 +21,6 @@ const (
 	stepDelete       = "delete"
 	stepWithdraw     = "withdraw"
 )
-
-var errNoAvailability = errors.New("availability submission does not exist")
 
 func (runtime *Runtime) handleTitleReply(
 	ctx context.Context,
@@ -48,7 +45,9 @@ func (runtime *Runtime) handleTitleReply(
 		created, err := runtime.scheduling.CreateSession(ctx, groupID, member.UserID, title)
 		if err != nil {
 			runtime.invalidateFailedFlow(key, state, err)
-			runtime.sendRequested(ctx, group, member.ChatID, sessionFlowError(group.Language, err), nil)
+
+			response := runtime.errorResponse(group, state.Operation, operationError, err)
+			runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 			return
 		}
 
@@ -60,7 +59,9 @@ func (runtime *Runtime) handleTitleReply(
 	err := runtime.scheduling.UpdateTitle(ctx, state.SessionID, groupID, title)
 	if err != nil {
 		runtime.invalidateFailedFlow(key, state, err)
-		runtime.sendRequested(ctx, group, member.ChatID, sessionFlowError(group.Language, err), nil)
+
+		response := runtime.errorResponse(group, state.Operation, operationError, err)
+		runtime.sendRequested(ctx, group, member.ChatID, response, nil)
 		return
 	}
 
@@ -110,11 +111,11 @@ func (runtime *Runtime) handleFlowCallback(
 		details, err := runtime.scheduling.GetSession(ctx, state.SessionID, group.GroupID)
 		if err != nil {
 			runtime.invalidateFailedFlow(key, state, err)
-			return sessionFlowError(group.Language, err)
+			return runtime.errorResponse(group, state.Operation, operationError, err)
 		}
 		if err := runtime.scheduling.DeleteSession(ctx, state.SessionID, group.GroupID); err != nil {
 			runtime.invalidateFailedFlow(key, state, err)
-			return sessionFlowError(group.Language, err)
+			return runtime.errorResponse(group, state.Operation, operationError, err)
 		}
 
 		runtime.inputs.InvalidateSession(group.GroupID, state.SessionID)
@@ -133,7 +134,7 @@ func (runtime *Runtime) handleFlowCallback(
 		removed, err := runtime.scheduling.WithdrawAvailability(ctx, state.SessionID, group.GroupID, member.UserID)
 		if err != nil {
 			runtime.invalidateFailedFlow(key, state, err)
-			return sessionFlowError(group.Language, err)
+			return runtime.errorResponse(group, state.Operation, operationError, err)
 		}
 
 		_ = runtime.inputs.Remove(key, state.FlowID)
@@ -148,59 +149,6 @@ func (runtime *Runtime) handleFlowCallback(
 	}
 }
 
-func invalidatesFlow(operation string, err error) bool {
-	if errors.Is(err, errNoAvailability) {
-		return true
-	}
-
-	var classified *scheduling.Error
-	if !errors.As(err, &classified) {
-		return false
-	}
-
-	switch classified.Kind {
-	case scheduling.NotFound, scheduling.Forbidden, scheduling.InvalidState:
-		return true
-	case scheduling.Conflict:
-		return operation == flowCreate
-	default:
-		return false
-	}
-}
-
-func (runtime *Runtime) invalidateFailedFlow(key InputKey, state InputState, err error) {
-	if invalidatesFlow(state.Operation, err) {
-		_ = runtime.inputs.Remove(key, state.FlowID)
-	}
-}
-
-func sessionFlowError(language Language, err error) string {
-	if errors.Is(err, errConfirmationOutdated) {
-		return message(language, msgConfirmOutdated)
-	}
-
-	if errors.Is(err, errSessionNotAvailable) {
-		return message(language, msgSessionUnavailable)
-	}
-
-	if errors.Is(err, errNoAvailability) {
-		return message(language, msgNoAvailability)
-	}
-
-	var classified *scheduling.Error
-	if errors.As(err, &classified) {
-		switch classified.Kind {
-		case scheduling.NotFound, scheduling.Forbidden:
-			return message(language, msgSessionUnavailable)
-		case scheduling.Conflict:
-			return message(language, msgSessionConflict)
-		case scheduling.InvalidState:
-			return message(language, msgSessionClosed)
-		}
-	}
-	return actionError(language)
-}
-
 func (runtime *Runtime) showMutationResult(
 	ctx context.Context,
 	group ChatGroup,
@@ -212,7 +160,7 @@ func (runtime *Runtime) showMutationResult(
 	text := message(group.Language, key, title)
 	details, err := runtime.scheduling.GetSession(ctx, sessionID, group.GroupID)
 	if err != nil {
-		runtime.logger.Warn("telegram session refresh failed", "group_id", group.GroupID, "error", err)
+		logFailure(runtime.logger, "telegram session refresh failed", err, false, "group_id", group.GroupID)
 		runtime.sendMutationResponse(ctx, group, text, nil, silent)
 	} else {
 		view := renderSessionDetail(group, details, -1, 0)
@@ -224,7 +172,7 @@ func (runtime *Runtime) showMutationResult(
 func (runtime *Runtime) showWithdrawalResult(ctx context.Context, group ChatGroup, sessionID string) {
 	details, err := runtime.scheduling.GetSession(ctx, sessionID, group.GroupID)
 	if err != nil {
-		runtime.logger.Warn("telegram session refresh failed", "group_id", group.GroupID, "error", err)
+		logFailure(runtime.logger, "telegram session refresh failed", err, false, "group_id", group.GroupID)
 		runtime.sendMutationResponse(ctx, group, message(group.Language, msgWithdrawalDone), nil, true)
 		return
 	}
@@ -260,7 +208,7 @@ func (runtime *Runtime) sendMutationResponse(
 		})
 		return err
 	})
-	if err != nil {
-		runtime.logger.Warn("telegram session result delivery failed", "group_id", group.GroupID)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		logFailure(runtime.logger, "telegram session result delivery failed", err, true, "group_id", group.GroupID)
 	}
 }

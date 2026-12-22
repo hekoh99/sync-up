@@ -8,6 +8,7 @@ import (
 type messageKey string
 
 const (
+	msgInvalidInput                messageKey = "invalid_input"
 	msgConfirmStart                messageKey = "confirm_start"
 	msgConfirmRanges               messageKey = "confirm_ranges"
 	msgConfirmChooseRange          messageKey = "confirm_choose_range"
@@ -138,6 +139,7 @@ const (
 // messageResources keeps translations independent from interaction logic.
 var messageResources = map[Language]map[messageKey]string{
 	LanguageEnglish: {
+		msgInvalidInput:                "The input is invalid. Please review it and try again.",
 		msgConfirmStart:                "Confirm session",
 		msgConfirmRanges:               "Choose a common availability range — %s",
 		msgConfirmChooseRange:          "Choose this range",
@@ -265,6 +267,7 @@ var messageResources = map[Language]map[messageKey]string{
 		msgSettingsSaved:               "Settings updated.",
 	},
 	LanguageKorean: {
+		msgInvalidInput:                "입력이 올바르지 않습니다. 확인한 후 다시 시도하세요.",
 		msgConfirmStart:                "세션 확정",
 		msgConfirmRanges:               "공통 가능 시간 선택 — %s",
 		msgConfirmChooseRange:          "이 시간 선택",

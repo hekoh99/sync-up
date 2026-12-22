@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -28,10 +29,8 @@ func (runtime *Runtime) handleInputReply(ctx context.Context, groupID string, up
 
 	group, member, err := runtime.requestAccess(ctx, groupID, update, false)
 	if err != nil {
-		if errors.Is(err, ErrGroupMembershipRequired) {
-			runtime.inputs.ClearUser(key)
-		}
-		runtime.sendRequested(ctx, group, update.Message.Chat.ID, requestError(group.Language, err), nil)
+		response := runtime.errorResponse(group, "authorization", accessError, err)
+		runtime.sendRequested(ctx, group, update.Message.Chat.ID, response, nil)
 		return
 	}
 
@@ -62,7 +61,7 @@ func (runtime *Runtime) beginInputFlow(
 	sessionID string,
 ) string {
 	if err := runtime.validateInputFlow(ctx, group.GroupID, member.UserID, operation, sessionID); err != nil {
-		return sessionFlowError(group.Language, err)
+		return runtime.errorResponse(group, operation, operationError, err)
 	}
 
 	key := InputKey{
@@ -89,7 +88,7 @@ func (runtime *Runtime) beginInputFlow(
 
 		prompt, sendError := runtime.sendInputMessage(ctx, group, message(group.Language, msgReplacePrompt), keyboard, nil)
 		if sendError != nil {
-			return actionError(group.Language)
+			return runtime.errorResponse(group, operation, operationError, sendError)
 		}
 
 		replacement := inputReplacement{
@@ -107,7 +106,7 @@ func (runtime *Runtime) beginInputFlow(
 	}
 
 	if !errors.Is(err, ErrInputNotFound) {
-		return actionError(group.Language)
+		return runtime.errorResponse(group, operation, operationError, err)
 	}
 
 	state := InputState{
@@ -128,13 +127,13 @@ func (runtime *Runtime) beginInputFlow(
 			return message(group.Language, msgFlowUnavailable)
 		}
 
-		return actionError(group.Language)
+		return runtime.errorResponse(group, operation, operationError, err)
 	}
 
 	if err := runtime.showInputPrompt(ctx, group, key, state, user); err != nil {
 		_ = runtime.inputs.Remove(key, state.FlowID)
 
-		return sessionFlowError(group.Language, err)
+		return runtime.errorResponse(group, operation, operationError, err)
 	}
 
 	return ""
@@ -308,11 +307,11 @@ func (runtime *Runtime) sendInputMessage(
 	})
 
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errTelegramDelivery, err)
 	}
 
 	if sent == nil || sent.ID <= 0 {
-		return nil, errors.New("telegram input prompt missing message ID")
+		return nil, errMissingPromptMessage
 	}
 
 	return sent, nil
@@ -345,7 +344,7 @@ func (runtime *Runtime) handleReplacement(
 			_ = runtime.inputs.CancelReplacement(key, parts[2], promptID)
 		}
 
-		return sessionFlowError(group.Language, err)
+		return runtime.errorResponse(group, pending.Operation, operationError, err)
 	}
 
 	newState := InputState{
@@ -368,7 +367,7 @@ func (runtime *Runtime) handleReplacement(
 	if err := runtime.showInputPrompt(ctx, group, key, newState, &callback.From); err != nil {
 		_ = runtime.inputs.Remove(key, newState.FlowID)
 
-		return sessionFlowError(group.Language, err)
+		return runtime.errorResponse(group, pending.Operation, operationError, err)
 	}
 
 	return ""
