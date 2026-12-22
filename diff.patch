@@ -1,0 +1,1649 @@
+diff --git a/README.md b/README.md
+index 75e14d5..f76018e 100644
+--- a/README.md
++++ b/README.md
+@@ -70,7 +70,9 @@ input. Administrators can use `/language` and `/notifications` to change group
+ settings. Members can create Sessions, rename Open Sessions, delete Open
+ or Confirmed Sessions, and submit, edit, or withdraw availability. Availability
+ editing supports `/resume` and `/back`; unsubmitted edits remain in memory.
+-Session details also provide submitted and common availability views.
++Session details also provide submitted and common availability views. Members
++can confirm an Open Session from its common availability; confirmation is
++irreversible. `/resume` and `/back` also work during confirmation.
+ It does reconcile existing Open Session submissions against current Telegram
+ membership at startup and after administrator access is restored. Observed
+ member departures can also remove Open Session submissions. Real Telegram
+diff --git a/docs/telegram-adapter-implementation-plan.md b/docs/telegram-adapter-implementation-plan.md
+index 5838599..4f77b9c 100644
+--- a/docs/telegram-adapter-implementation-plan.md
++++ b/docs/telegram-adapter-implementation-plan.md
+@@ -708,7 +708,7 @@ Users can accurately view common availability calculated from actual persisted s
+ 
+ ### Task 19. Session Confirmation
+ 
+-**Status:** Pending.  
++**Status:** Implemented; real Telegram group verification pending.
+ **Original task(s):** 23 (plus relevant portions of 06)
+ 
+ **Implementation**
+@@ -877,7 +877,7 @@ All essential functionality works together in the actual Telegram environment us
+ - [x] Task 16. Availability Submission and Editing
+ - [x] Task 17. Submitted Availability Viewing and Display Name Resolution
+ - [x] Task 18. Common Availability Viewing
+-- [ ] Task 19. Session Confirmation
++- [x] Task 19. Session Confirmation
+ 
+ 
+ ### Phase 5. Reliability and Deployment
+diff --git a/docs/telegram-adapter.md b/docs/telegram-adapter.md
+index f51adca..497eb90 100644
+--- a/docs/telegram-adapter.md
++++ b/docs/telegram-adapter.md
+@@ -162,8 +162,8 @@ The Bot does not automatically pin the main menu.
+ | `/start` | Introduce SyncUp and display the main menu |
+ | `/menu` | Display the current main menu |
+ | `/cancel` | Cancel the user's active input flow |
+-| `/resume` | Resume the user's availability editing flow |
+-| `/back` | Return to the availability editing summary |
++| `/resume` | Resume the user's availability editing or confirmation flow |
++| `/back` | Return to the availability editing summary or confirmation range list |
+ | `/language` | Configure the group's language |
+ | `/notifications` | Configure the group's notification policy |
+ 
+@@ -504,6 +504,11 @@ Submission or approval from every group member is not required.
+ 6. Execute the confirmation operation after explicit user approval.
+ 7. Display the operation result and apply the group's notification policy.
+ 
++When notifications are Off, update the requesting user's confirmation screen
++with the result without sending an automatic group announcement. Cancelling
++the confirmation process discards its input; it does not reverse a confirmed
++Session.
++
+ The confirmation screen includes:
+ 
+ - Session title.
+@@ -580,6 +585,8 @@ Calling `/menu` does not cancel an active input flow.
+ A user may resume an existing flow through its valid input screen.
+ For availability editing, `/resume` restores the current screen and `/back`
+ returns to the selection summary.
++For confirmation, `/resume` restores the current screen and `/back` returns to
++the common-range selection screen.
+ 
+ Calling `/cancel` discards the user's active input state.
+ 
+diff --git a/internal/adapter/telegram/availability_flow.go b/internal/adapter/telegram/availability_flow.go
+index 100a92f..30d4f44 100644
+--- a/internal/adapter/telegram/availability_flow.go
++++ b/internal/adapter/telegram/availability_flow.go
+@@ -8,7 +8,6 @@ import (
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/go-telegram/bot"
+ 	"github.com/go-telegram/bot/models"
+ 	"github.com/hekoh99/sync-up/internal/scheduling"
+ 	"github.com/hekoh99/sync-up/internal/timezone"
+@@ -665,7 +664,7 @@ func (runtime *Runtime) handleAvailabilityCallback(
+ 	}
+ 
+ 	view := renderAvailability(group, state.FlowID, updated)
+-	err = runtime.editAvailabilityScreen(ctx, group, callback.Message.Message.ID, view)
++	err = runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
+ 	if err != nil {
+ 		return availabilityDeliveryError(group.Language)
+ 	}
+@@ -705,7 +704,7 @@ func (runtime *Runtime) refreshAvailabilityScreen(
+ 	}
+ 
+ 	view := renderAvailability(group, state.FlowID, snapshot)
+-	return runtime.editAvailabilityScreen(ctx, group, messageID, view)
++	return runtime.editScreen(ctx, group, messageID, view)
+ }
+ 
+ func availabilityIndexOnPage(index int, indexes []int, page int) bool {
+@@ -758,31 +757,6 @@ func validAvailabilityAction(view, action, argument string) bool {
+ 	return false
+ }
+ 
+-func (runtime *Runtime) editAvailabilityScreen(ctx context.Context, group ChatGroup, messageID int, view screen) error {
+-	if !validKeyboard(view.keyboard) {
+-		return ErrInvalidInputState
+-	}
+-
+-	keyboard := view.keyboard
+-
+-	if keyboard == nil {
+-		keyboard = [][]models.InlineKeyboardButton{}
+-	}
+-
+-	return retryRateLimit(ctx, func() error {
+-		_, err := runtime.messenger.EditMessageText(ctx, &bot.EditMessageTextParams{
+-			ChatID:    group.CurrentChatID,
+-			MessageID: messageID,
+-			Text:      screenText(view.text),
+-			ReplyMarkup: &models.InlineKeyboardMarkup{
+-				InlineKeyboard: keyboard,
+-			},
+-		})
+-
+-		return err
+-	})
+-}
+-
+ func (runtime *Runtime) submitAvailability(
+ 	ctx context.Context,
+ 	group ChatGroup,
+@@ -844,7 +818,7 @@ func (runtime *Runtime) submitAvailability(
+ 				keyboard: keyboard,
+ 			}
+ 
+-			if editError := runtime.editAvailabilityScreen(ctx, group, callback.Message.Message.ID, view); editError != nil {
++			if editError := runtime.editScreen(ctx, group, callback.Message.Message.ID, view); editError != nil {
+ 				runtime.logger.Warn("telegram availability result update failed", "group_id", group.GroupID)
+ 			}
+ 		} else {
+@@ -871,7 +845,7 @@ func (runtime *Runtime) submitAvailability(
+ 			keyboard: keyboard,
+ 		}
+ 
+-		err := runtime.editAvailabilityScreen(ctx, group, callback.Message.Message.ID, view)
++		err := runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
+ 		if err != nil {
+ 			runtime.logger.Warn("telegram availability result update failed", "group_id", group.GroupID)
+ 		}
+diff --git a/internal/adapter/telegram/availability_views.go b/internal/adapter/telegram/availability_views.go
+index fe749da..a1e8e2f 100644
+--- a/internal/adapter/telegram/availability_views.go
++++ b/internal/adapter/telegram/availability_views.go
+@@ -144,7 +144,7 @@ func (runtime *Runtime) commonAvailability(
+ 		text += "\n\n" + message(group.Language, msgNoQualifyingCommon)
+ 	default:
+ 		current := pages[page]
+-		duration := formatDuration(current.selected.End.Sub(current.selected.Start))
++		duration := formatRangeDuration(current.selected.Start, current.selected.End)
+ 		text += fmt.Sprintf("\n\n%d. %s", current.index+1,
+ 			message(group.Language, msgCommonDuration, duration))
+ 		text += "\nUTC: " + formatLocalRange(current.selected.Start, current.selected.End, time.UTC)
+@@ -159,7 +159,16 @@ func (runtime *Runtime) commonAvailability(
+ 		}
+ 	}
+ 
+-	return renderAvailabilityView(group, "common", sessionID, sessionPage, page, len(pages), text), nil
++	view := renderAvailabilityView(group, "common", sessionID, sessionPage, page, len(pages), text)
++	if len(common.Ranges) > 0 && details.Status == string(scheduling.SessionOpen) {
++		view.keyboard = append([][]models.InlineKeyboardButton{
++			{
++				button(message(group.Language, msgConfirmStart), "confirm:"+sessionID),
++			},
++		}, view.keyboard...)
++	}
++
++	return view, nil
+ }
+ 
+ func commonPages(common scheduling.CommonAvailabilityDTO) []commonPage {
+diff --git a/internal/adapter/telegram/handler.go b/internal/adapter/telegram/handler.go
+index 943eb83..5cad4a8 100644
+--- a/internal/adapter/telegram/handler.go
++++ b/internal/adapter/telegram/handler.go
+@@ -89,13 +89,27 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
+ 		text := message(group.Language, msgNoActiveInput)
+ 		if err == nil && runtime.inputs.Remove(key, state.FlowID) == nil {
+ 			text = message(group.Language, msgInputCancelled)
++			if state.Operation == flowConfirm {
++				text = message(group.Language, msgConfirmCancelled)
++			}
++		} else if err != nil && runtime.inputs.CancelOrphanedReplacement(key) {
++			text = message(group.Language, msgReplacementCancelled)
+ 		}
+ 		runtime.sendRequested(ctx, group, member.ChatID, text, nil)
+ 		return
+ 	}
+ 
+ 	if command == "resume" || command == "back" {
+-		runtime.resumeAvailability(ctx, group, member, update.Message.From, command == "back")
++		key := InputKey{
++			GroupID: member.GroupID,
++			UserID:  member.UserID,
++		}
++		state, stateError := runtime.inputs.Get(key)
++		if stateError == nil && state.Operation == flowConfirm {
++			runtime.resumeConfirmation(ctx, group, member, command == "back")
++		} else {
++			runtime.resumeAvailability(ctx, group, member, update.Message.From, command == "back")
++		}
+ 		return
+ 	}
+ 
+@@ -161,7 +175,7 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
+ 	}
+ 
+ 	if len(parts) == 2 && parts[1] != "" &&
+-		(parts[0] == flowRename || parts[0] == flowDelete || parts[0] == flowWithdraw) {
++		(parts[0] == flowRename || parts[0] == flowDelete || parts[0] == flowWithdraw || parts[0] == flowConfirm) {
+ 		response = runtime.beginInputFlow(ctx, group, member, &callback.From, parts[0], parts[1])
+ 		return
+ 	}
+@@ -176,6 +190,11 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
+ 		return
+ 	}
+ 
++	if len(parts) >= 4 && parts[0] == "c" {
++		response = runtime.handleConfirmationCallback(ctx, group, member, callback, parts)
++		return
++	}
++
+ 	if len(parts) > 0 && parts[0] == "flow" {
+ 		response = runtime.handleFlowCallback(ctx, group, member, callback, parts)
+ 		return
+@@ -255,17 +274,7 @@ func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, upda
+ 		return
+ 	}
+ 
+-	err = retryRateLimit(ctx, func() error {
+-		_, err := runtime.messenger.EditMessageText(ctx, &bot.EditMessageTextParams{
+-			ChatID:    group.CurrentChatID,
+-			MessageID: callback.Message.Message.ID,
+-			Text:      screenText(view.text),
+-			ReplyMarkup: &models.InlineKeyboardMarkup{
+-				InlineKeyboard: view.keyboard,
+-			},
+-		})
+-		return err
+-	})
++	err = runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
+ 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
+ 		runtime.logger.Warn("telegram screen update failed", "group_id", groupID)
+ 		if updated {
+@@ -445,3 +454,28 @@ func (runtime *Runtime) handleSettings(
+ 
+ 	return renderSettings(group, setting), true, nil
+ }
++
++func (runtime *Runtime) editScreen(ctx context.Context, group ChatGroup, messageID int, view screen) error {
++	if !validKeyboard(view.keyboard) {
++		return ErrInvalidInputState
++	}
++
++	keyboard := view.keyboard
++
++	if keyboard == nil {
++		keyboard = [][]models.InlineKeyboardButton{}
++	}
++
++	return retryRateLimit(ctx, func() error {
++		_, err := runtime.messenger.EditMessageText(ctx, &bot.EditMessageTextParams{
++			ChatID:    group.CurrentChatID,
++			MessageID: messageID,
++			Text:      screenText(view.text),
++			ReplyMarkup: &models.InlineKeyboardMarkup{
++				InlineKeyboard: keyboard,
++			},
++		})
++
++		return err
++	})
++}
+diff --git a/internal/adapter/telegram/input_flow.go b/internal/adapter/telegram/input_flow.go
+index d1d6ffa..7e114bb 100644
+--- a/internal/adapter/telegram/input_flow.go
++++ b/internal/adapter/telegram/input_flow.go
+@@ -124,6 +124,10 @@ func (runtime *Runtime) beginInputFlow(
+ 
+ 	state, err = runtime.inputs.Start(key, state)
+ 	if err != nil {
++		if errors.Is(err, ErrInputAlreadyActive) {
++			return message(group.Language, msgFlowUnavailable)
++		}
++
+ 		return actionError(group.Language)
+ 	}
+ 
+@@ -158,7 +162,8 @@ func (runtime *Runtime) validateInputFlow(
+ 		return nil
+ 	}
+ 
+-	if operation != flowRename && operation != flowDelete && operation != flowWithdraw && operation != flowAvailability {
++	if operation != flowRename && operation != flowDelete && operation != flowWithdraw &&
++		operation != flowAvailability && operation != flowConfirm {
+ 		return errInvalidCallback
+ 	}
+ 
+@@ -167,7 +172,7 @@ func (runtime *Runtime) validateInputFlow(
+ 		return err
+ 	}
+ 
+-	if (operation == flowRename || operation == flowWithdraw || operation == flowAvailability) &&
++	if (operation == flowRename || operation == flowWithdraw || operation == flowAvailability || operation == flowConfirm) &&
+ 		details.Status != string(scheduling.SessionOpen) {
+ 		return &scheduling.Error{
+ 			Kind: scheduling.InvalidState,
+@@ -199,6 +204,10 @@ func (runtime *Runtime) showInputPrompt(
+ 		return runtime.startAvailability(ctx, group, key, state, user)
+ 	}
+ 
++	if state.Operation == flowConfirm {
++		return runtime.startConfirmation(ctx, group, key, state)
++	}
++
+ 	if err := runtime.validateInputFlow(ctx, group.GroupID, key.UserID, state.Operation, state.SessionID); err != nil {
+ 		return err
+ 	}
+@@ -327,6 +336,10 @@ func (runtime *Runtime) handleReplacement(
+ 			return message(group.Language, msgFlowUnavailable)
+ 		}
+ 
++		if pending.orphaned {
++			return message(group.Language, msgReplacementCancelled)
++		}
++
+ 		return message(group.Language, msgFlowKept)
+ 	}
+ 
+diff --git a/internal/adapter/telegram/input_state.go b/internal/adapter/telegram/input_state.go
+index 2a8ff95..9c2a773 100644
+--- a/internal/adapter/telegram/input_state.go
++++ b/internal/adapter/telegram/input_state.go
+@@ -49,6 +49,8 @@ type inputReplacement struct {
+ 	PromptMessageID int64
+ 	Operation       string
+ 	SessionID       string
++	orphaned        bool
++	expires         time.Time
+ }
+ 
+ // InputStateManager stores temporary input independently for each group and user.
+@@ -83,6 +85,14 @@ func (manager *InputStateManager) Start(key InputKey, state InputState) (InputSt
+ 		return InputState{}, ErrInputAlreadyActive
+ 	}
+ 
++	if replacement, exists := manager.replacements[key]; exists && replacement.orphaned {
++		if now.Before(replacement.expires) {
++			return InputState{}, ErrInputAlreadyActive
++		}
++
++		delete(manager.replacements, key)
++	}
++
+ 	return manager.newState(key, state, now)
+ }
+ 
+@@ -320,7 +330,14 @@ func (manager *InputStateManager) HasReplacement(key InputKey, flowID string) bo
+ 	manager.mutex.Lock()
+ 	defer manager.mutex.Unlock()
+ 
++	now := manager.now()
++	manager.active(key, now)
+ 	replacement, exists := manager.replacements[key]
++	if exists && replacement.orphaned && !now.Before(replacement.expires) {
++		delete(manager.replacements, key)
++		return false
++	}
++
+ 	return exists && replacement.FlowID == flowID
+ }
+ 
+@@ -332,14 +349,8 @@ func (manager *InputStateManager) GetReplacement(
+ 	manager.mutex.Lock()
+ 	defer manager.mutex.Unlock()
+ 
+-	state, exists := manager.active(key, manager.now())
+-	replacement, pending := manager.replacements[key]
+-	if !exists || !pending || state.FlowID != flowID || replacement.FlowID != flowID ||
+-		replacement.PromptMessageID != promptID {
+-		return inputReplacement{}, ErrInputOutdated
+-	}
+-
+-	return replacement, nil
++	_, replacement, err := manager.validReplacement(key, flowID, promptID, manager.now())
++	return replacement, err
+ }
+ 
+ // GetReplacementForAction records activity only for the current confirmation screen.
+@@ -352,15 +363,18 @@ func (manager *InputStateManager) GetReplacementForAction(
+ 	defer manager.mutex.Unlock()
+ 
+ 	now := manager.now()
+-	state, exists := manager.active(key, now)
+-	replacement, pending := manager.replacements[key]
+-	if !exists || !pending || state.FlowID != flowID || replacement.FlowID != flowID ||
+-		replacement.PromptMessageID != promptID {
++	state, replacement, err := manager.validReplacement(key, flowID, promptID, now)
++	if err != nil {
+ 		return inputReplacement{}, ErrInputOutdated
+ 	}
+ 
+-	state.LastActivity = now
+-	manager.states[key] = state
++	if replacement.orphaned {
++		replacement.expires = now.Add(inputStateTimeout)
++		manager.replacements[key] = replacement
++	} else {
++		state.LastActivity = now
++		manager.states[key] = state
++	}
+ 
+ 	return replacement, nil
+ }
+@@ -370,15 +384,16 @@ func (manager *InputStateManager) CancelReplacement(key InputKey, flowID string,
+ 	defer manager.mutex.Unlock()
+ 
+ 	now := manager.now()
+-	state, exists := manager.active(key, now)
+-	replacement, pending := manager.replacements[key]
+-	if !exists || !pending || state.FlowID != flowID || replacement.FlowID != flowID ||
+-		replacement.PromptMessageID != promptID {
++	state, replacement, err := manager.validReplacement(key, flowID, promptID, now)
++	if err != nil {
+ 		return ErrInputOutdated
+ 	}
+ 
+-	state.LastActivity = now
+-	manager.states[key] = state
++	if !replacement.orphaned {
++		state.LastActivity = now
++		manager.states[key] = state
++	}
++
+ 	delete(manager.replacements, key)
+ 	return nil
+ }
+@@ -393,10 +408,8 @@ func (manager *InputStateManager) ConfirmReplacement(
+ 	defer manager.mutex.Unlock()
+ 
+ 	now := manager.now()
+-	state, exists := manager.active(key, now)
+-	replacement, pending := manager.replacements[key]
+-	if !exists || !pending || state.FlowID != flowID || replacement.FlowID != flowID ||
+-		replacement.PromptMessageID != promptID || replacement.Operation != newState.Operation ||
++	_, replacement, err := manager.validReplacement(key, flowID, promptID, now)
++	if err != nil || replacement.Operation != newState.Operation ||
+ 		replacement.SessionID != newState.SessionID || !validInput(key, newState) {
+ 		return InputState{}, ErrInputOutdated
+ 	}
+@@ -404,6 +417,49 @@ func (manager *InputStateManager) ConfirmReplacement(
+ 	return manager.newState(key, newState, now)
+ }
+ 
++// validReplacement must be called with the manager mutex held.
++func (manager *InputStateManager) validReplacement(
++	key InputKey,
++	flowID string,
++	promptID int64,
++	now time.Time,
++) (InputState, inputReplacement, error) {
++	state, exists := manager.active(key, now)
++	replacement, pending := manager.replacements[key]
++	if !pending || replacement.FlowID != flowID || replacement.PromptMessageID != promptID {
++		return InputState{}, inputReplacement{}, ErrInputOutdated
++	}
++
++	if replacement.orphaned {
++		if exists || !now.Before(replacement.expires) {
++			delete(manager.replacements, key)
++			return InputState{}, inputReplacement{}, ErrInputOutdated
++		}
++
++		return InputState{}, replacement, nil
++	}
++
++	if !exists || state.FlowID != flowID {
++		return InputState{}, inputReplacement{}, ErrInputOutdated
++	}
++
++	return state, replacement, nil
++}
++
++// CancelOrphanedReplacement discards a pending flow whose original input was invalidated.
++func (manager *InputStateManager) CancelOrphanedReplacement(key InputKey) bool {
++	manager.mutex.Lock()
++	defer manager.mutex.Unlock()
++
++	replacement, exists := manager.replacements[key]
++	if !exists || !replacement.orphaned {
++		return false
++	}
++
++	delete(manager.replacements, key)
++	return manager.now().Before(replacement.expires)
++}
++
+ // InvalidateSession removes all input targeting one Session in a group.
+ func (manager *InputStateManager) InvalidateSession(groupID, sessionID string) int {
+ 	if strings.TrimSpace(groupID) == "" || strings.TrimSpace(sessionID) == "" {
+@@ -424,9 +480,53 @@ func (manager *InputStateManager) InvalidateSession(groupID, sessionID string) i
+ 		}
+ 	}
+ 
++	for key, replacement := range manager.replacements {
++		if key.GroupID == groupID && replacement.SessionID == sessionID {
++			delete(manager.replacements, key)
++		}
++	}
++
+ 	return removed
+ }
+ 
++// InvalidateSessionOperations removes the specified operations targeting a
++// Session while retaining other inputs and pending replacements.
++func (manager *InputStateManager) InvalidateSessionOperations(groupID, sessionID string, operations ...string) {
++	if strings.TrimSpace(groupID) == "" || strings.TrimSpace(sessionID) == "" {
++		return
++	}
++
++	invalidOperations := make(map[string]bool, len(operations))
++	for _, operation := range operations {
++		invalidOperations[operation] = true
++	}
++
++	manager.mutex.Lock()
++	defer manager.mutex.Unlock()
++
++	for key, state := range manager.states {
++		if key.GroupID != groupID || state.SessionID != sessionID || !invalidOperations[state.Operation] {
++			continue
++		}
++
++		delete(manager.states, key)
++		replacement, pending := manager.replacements[key]
++		if pending && (replacement.SessionID != sessionID || !invalidOperations[replacement.Operation]) {
++			replacement.orphaned = true
++			replacement.expires = state.LastActivity.Add(inputStateTimeout)
++			manager.replacements[key] = replacement
++		} else {
++			delete(manager.replacements, key)
++		}
++	}
++
++	for key, replacement := range manager.replacements {
++		if key.GroupID == groupID && replacement.SessionID == sessionID && invalidOperations[replacement.Operation] {
++			delete(manager.replacements, key)
++		}
++	}
++}
++
+ // ClearUser removes the departing user's temporary input in one group.
+ func (manager *InputStateManager) ClearUser(key InputKey) {
+ 	manager.mutex.Lock()
+@@ -450,6 +550,12 @@ func (manager *InputStateManager) ClearGroup(groupID string) int {
+ 		}
+ 	}
+ 
++	for key := range manager.replacements {
++		if key.GroupID == groupID {
++			delete(manager.replacements, key)
++		}
++	}
++
+ 	return removed
+ }
+ 
+@@ -468,6 +574,13 @@ func (manager *InputStateManager) PruneExpired() int {
+ 		}
+ 	}
+ 
++	for key, replacement := range manager.replacements {
++		if replacement.orphaned && !now.Before(replacement.expires) {
++			delete(manager.replacements, key)
++			removed++
++		}
++	}
++
+ 	return removed
+ }
+ 
+diff --git a/internal/adapter/telegram/localization.go b/internal/adapter/telegram/localization.go
+index 7581ac7..acb7357 100644
+--- a/internal/adapter/telegram/localization.go
++++ b/internal/adapter/telegram/localization.go
+@@ -8,6 +8,23 @@ import (
+ type messageKey string
+ 
+ const (
++	msgConfirmStart                messageKey = "confirm_start"
++	msgConfirmRanges               messageKey = "confirm_ranges"
++	msgConfirmChooseRange          messageKey = "confirm_choose_range"
++	msgConfirmChooseWhole          messageKey = "confirm_choose_whole"
++	msgConfirmChoosePart           messageKey = "confirm_choose_part"
++	msgConfirmChooseStart          messageKey = "confirm_choose_start"
++	msgConfirmChooseEnd            messageKey = "confirm_choose_end"
++	msgConfirmReview               messageKey = "confirm_review"
++	msgConfirmWarning              messageKey = "confirm_warning"
++	msgConfirmApprove              messageKey = "confirm_approve"
++	msgConfirmOutdated             messageKey = "confirm_outdated"
++	msgConfirmCompleted            messageKey = "confirm_completed"
++	msgConfirmCompletedShort       messageKey = "confirm_completed_short"
++	msgConfirmResume               messageKey = "confirm_resume"
++	msgConfirmCancel               messageKey = "confirm_cancel"
++	msgConfirmCancelled            messageKey = "confirm_cancelled"
++	msgReplacementCancelled        messageKey = "replacement_cancelled"
+ 	msgViewSubmissions             messageKey = "view_submissions"
+ 	msgViewCommon                  messageKey = "view_common"
+ 	msgSubmissionsTitle            messageKey = "submissions_title"
+@@ -122,6 +139,23 @@ const (
+ // messageResources keeps translations independent from interaction logic.
+ var messageResources = map[Language]map[messageKey]string{
+ 	LanguageEnglish: {
++		msgConfirmStart:                "Confirm session",
++		msgConfirmRanges:               "Choose a common availability range — %s",
++		msgConfirmChooseRange:          "Choose this range",
++		msgConfirmChooseWhole:          "Use entire range",
++		msgConfirmChoosePart:           "Choose part of range",
++		msgConfirmChooseStart:          "Choose a start time",
++		msgConfirmChooseEnd:            "Choose an end time",
++		msgConfirmReview:               "Confirm session — %s",
++		msgConfirmWarning:              "Confirmation is irreversible. The session can no longer be modified.",
++		msgConfirmApprove:              "Confirm session",
++		msgConfirmOutdated:             "Availability has changed or the start has passed. Review common availability and choose a future start.",
++		msgConfirmCompleted:            "Session confirmed: %s",
++		msgConfirmCompletedShort:       "Session confirmed.",
++		msgConfirmResume:               "Use /resume to reopen the confirmation process or /cancel to stop it.",
++		msgConfirmCancel:               "Cancel confirmation process",
++		msgConfirmCancelled:            "Confirmation process cancelled. No confirmation was submitted by this action.",
++		msgReplacementCancelled:        "Pending input cancelled.",
+ 		msgViewSubmissions:             "Submitted availability",
+ 		msgViewCommon:                  "Common availability",
+ 		msgSubmissionsTitle:            "Submitted availability — %s",
+@@ -233,6 +267,23 @@ var messageResources = map[Language]map[messageKey]string{
+ 		msgSettingsSaved:               "Settings updated.",
+ 	},
+ 	LanguageKorean: {
++		msgConfirmStart:                "세션 확정",
++		msgConfirmRanges:               "공통 가능 시간 선택 — %s",
++		msgConfirmChooseRange:          "이 시간 선택",
++		msgConfirmChooseWhole:          "전체 시간 선택",
++		msgConfirmChoosePart:           "일부 시간 선택",
++		msgConfirmChooseStart:          "시작 시간 선택",
++		msgConfirmChooseEnd:            "종료 시간 선택",
++		msgConfirmReview:               "세션 확정 — %s",
++		msgConfirmWarning:              "확정은 되돌릴 수 없으며 이후 세션을 수정할 수 없습니다.",
++		msgConfirmApprove:              "세션 확정",
++		msgConfirmOutdated:             "가능 시간이 변경되었거나 시작 시간이 지났습니다. 공통 가능 시간을 다시 확인하고 미래의 시작 시간을 선택하세요.",
++		msgConfirmCompleted:            "세션 확정: %s",
++		msgConfirmCompletedShort:       "세션이 확정되었습니다.",
++		msgConfirmResume:               "/resume으로 확정 진행을 다시 열거나 /cancel로 진행을 중단하세요.",
++		msgConfirmCancel:               "확정 진행 취소",
++		msgConfirmCancelled:            "확정 진행을 취소했습니다. 이 동작으로 세션을 확정하지 않았습니다.",
++		msgReplacementCancelled:        "대기 중인 입력을 취소했습니다.",
+ 		msgViewSubmissions:             "제출된 가능 시간",
+ 		msgViewCommon:                  "공통 가능 시간",
+ 		msgSubmissionsTitle:            "제출된 가능 시간 — %s",
+diff --git a/internal/adapter/telegram/presentation.go b/internal/adapter/telegram/presentation.go
+index 14ceac6..ac32c4f 100644
+--- a/internal/adapter/telegram/presentation.go
++++ b/internal/adapter/telegram/presentation.go
+@@ -37,11 +37,17 @@ func formatLocalInstant(instant time.Time, location *time.Location) string {
+ 	return local.Format(layout)
+ }
+ 
+-func formatDuration(duration time.Duration) string {
+-	hours := duration / time.Hour
+-	duration %= time.Hour
+-	minutes := duration / time.Minute
+-	duration %= time.Minute
++func formatRangeDuration(start, end time.Time) string {
++	seconds := end.Unix() - start.Unix()
++	nanoseconds := end.Nanosecond() - start.Nanosecond()
++	if nanoseconds < 0 {
++		seconds--
++		nanoseconds += int(time.Second)
++	}
++
++	hours := seconds / 3600
++	minutes := seconds % 3600 / 60
++	remaining := time.Duration(seconds%60)*time.Second + time.Duration(nanoseconds)
+ 
+ 	var parts []string
+ 	if hours > 0 {
+@@ -52,8 +58,8 @@ func formatDuration(duration time.Duration) string {
+ 		parts = append(parts, fmt.Sprintf("%dm", minutes))
+ 	}
+ 
+-	if duration > 0 || len(parts) == 0 {
+-		parts = append(parts, duration.String())
++	if remaining > 0 || len(parts) == 0 {
++		parts = append(parts, remaining.String())
+ 	}
+ 
+ 	return strings.Join(parts, " ")
+diff --git a/internal/adapter/telegram/session_flow.go b/internal/adapter/telegram/session_flow.go
+index fc7f59b..7876b4f 100644
+--- a/internal/adapter/telegram/session_flow.go
++++ b/internal/adapter/telegram/session_flow.go
+@@ -13,6 +13,7 @@ import (
+ 
+ const (
+ 	flowAvailability = "availability"
++	flowConfirm      = "confirm"
+ 	flowCreate       = "create"
+ 	flowRename       = "rename"
+ 	flowDelete       = "delete"
+@@ -174,6 +175,14 @@ func (runtime *Runtime) invalidateFailedFlow(key InputKey, state InputState, err
+ }
+ 
+ func sessionFlowError(language Language, err error) string {
++	if errors.Is(err, errConfirmationOutdated) {
++		return message(language, msgConfirmOutdated)
++	}
++
++	if errors.Is(err, errSessionNotAvailable) {
++		return message(language, msgSessionUnavailable)
++	}
++
+ 	if errors.Is(err, errNoAvailability) {
+ 		return message(language, msgNoAvailability)
+ 	}
+diff --git a/internal/adapter/telegram/telegram_test.go b/internal/adapter/telegram/telegram_test.go
+index 091eec2..2369656 100644
+--- a/internal/adapter/telegram/telegram_test.go
++++ b/internal/adapter/telegram/telegram_test.go
+@@ -1672,9 +1672,10 @@ func TestRuntimeAcknowledgesUnauthorizedGroupCallback(t *testing.T) {
+ }
+ 
+ type recoveryTestRepository struct {
+-	session     *scheduling.Session
+-	updates     int
+-	updateError error
++	session           *scheduling.Session
++	updates           int
++	updateError       error
++	confirmedGetError error
+ }
+ 
+ func (repository *recoveryTestRepository) Create(_ context.Context, session *scheduling.Session) error {
+@@ -1692,6 +1693,9 @@ func (repository *recoveryTestRepository) Get(_ context.Context, id string) (*sc
+ 	if repository.session == nil || repository.session.ID() != id {
+ 		return nil, &scheduling.Error{Kind: scheduling.NotFound}
+ 	}
++	if repository.session.Status() == scheduling.SessionConfirmed && repository.confirmedGetError != nil {
++		return nil, repository.confirmedGetError
++	}
+ 	return repository.session, nil
+ }
+ 
+@@ -5610,8 +5614,8 @@ func TestTimePresentationKeepsPrecisionAndReadableDurations(t *testing.T) {
+ 		t.Fatal("historical offset seconds were omitted")
+ 	}
+ 
+-	if formatDuration(90*time.Minute) != "1h 30m" || formatDuration(45*time.Minute) != "45m" ||
+-		formatDuration(time.Minute+1500*time.Millisecond) != "1m 1.5s" {
++	if formatRangeDuration(instant, instant.Add(90*time.Minute)) != "1h 30m" || formatRangeDuration(instant, instant.Add(45*time.Minute)) != "45m" ||
++		formatRangeDuration(instant, instant.Add(time.Minute+1500*time.Millisecond)) != "1m 1.5s" {
+ 		t.Fatal("duration formatting was not readable or lost precision")
+ 	}
+ }
+@@ -5655,3 +5659,874 @@ func TestDisplayNameCleanupExpiresIdleEntriesAndStops(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func confirmationTestAction(
++	t *testing.T,
++	runtime *Runtime,
++	key InputKey,
++	callback *models.Update,
++	action, argument string,
++) string {
++	t.Helper()
++
++	state, err := runtime.inputs.Get(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	snapshot, err := runtime.confirmationSnapshot(key, state.FlowID)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	data := confirmationCallback(state.FlowID, snapshot.revision, action, argument)
++	callback.ID++
++	callback.CallbackQuery.Data = data
++	callback.CallbackQuery.Message.Message.ID = int(state.PromptMessageID)
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	return data
++}
++
++func TestConfirmationWholeRangeAndNotifications(t *testing.T) {
++	for _, testCase := range []struct {
++		name   string
++		mode   NotificationMode
++		silent bool
++	}{
++		{
++			name: "default",
++			mode: NotificationDefault,
++		},
++		{
++			name:   "silent",
++			mode:   NotificationSilent,
++			silent: true,
++		},
++		{
++			name: "off",
++			mode: NotificationOff,
++		},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++			group := runtime.chats.(*testRuntimeChats).groups[-10]
++			group.NotificationMode = testCase.mode
++			runtime.chats.(*testRuntimeChats).groups[-10] = group
++
++			start := time.Date(2030, time.January, 2, 10, 10, 15, 123000000, time.UTC)
++			selected, err := scheduling.NewTimeRange(start, start.Add(95*time.Minute))
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			if err := repository.session.SubmitAvailability("telegram:20", "Asia/Seoul", availability); err != nil {
++				t.Fatal(err)
++			}
++
++			otherKey := InputKey{
++				GroupID: key.GroupID,
++				UserID:  "telegram:20",
++			}
++			otherState := InputState{
++				Operation: flowAvailability,
++				SessionID: "session",
++			}
++			if _, err := runtime.inputs.Start(otherKey, otherState); err != nil {
++				t.Fatal(err)
++			}
++
++			key.UserID = "telegram:21"
++			callback.CallbackQuery.From.ID = 21
++			callback.CallbackQuery.Data = "confirm:session"
++			runtime.handleUpdate(context.Background(), key.GroupID, callback)
++			confirmationTestAction(t, runtime, key, callback, "range", "")
++			confirmationTestAction(t, runtime, key, callback, "whole", "")
++
++			review := messenger.edits[len(messenger.edits)-1].Text
++			if !strings.Contains(review, "irreversible") || !strings.Contains(review, "Submissions included: 1") ||
++				!strings.Contains(review, "Asia/Seoul") || !strings.Contains(review, "1h 35m") {
++				t.Fatalf("confirmation review omitted information: %q", review)
++			}
++
++			callback.CallbackQuery.From.ID = 20
++			confirmationTestAction(t, runtime, key, callback, "approve", "")
++			callback.CallbackQuery.From.ID = 21
++			if repository.session.Status() != scheduling.SessionOpen {
++				t.Fatal("another member confirmed the input flow")
++			}
++
++			messagesBefore := len(messenger.messages)
++			editsBefore := len(messenger.edits)
++			approval := confirmationTestAction(t, runtime, key, callback, "approve", "")
++			confirmed, exists := repository.session.ConfirmedTime()
++			if !exists || !confirmed.Start().Equal(start) || !confirmed.End().Equal(selected.End()) {
++				t.Fatal("entire non-aligned range was not confirmed exactly")
++			}
++
++			if testCase.mode == NotificationOff {
++				if len(messenger.messages) != messagesBefore || len(messenger.edits) != editsBefore+1 ||
++					!strings.Contains(messenger.edits[editsBefore].Text, "Session confirmed") {
++					t.Fatal("notification off did not update the requested confirmation result")
++				}
++			} else if len(messenger.messages) != messagesBefore+1 ||
++				messenger.messages[messagesBefore].DisableNotification != testCase.silent {
++				t.Fatal("confirmation result did not follow the notification policy")
++			}
++
++			if _, err := runtime.inputs.Get(otherKey); !errors.Is(err, ErrInputNotFound) {
++				t.Fatal("confirmation did not invalidate another user's session input")
++			}
++
++			writes := repository.updates
++			callback.CallbackQuery.Data = approval
++			runtime.handleUpdate(context.Background(), key.GroupID, callback)
++			if repository.updates != writes {
++				t.Fatal("replaying confirmation repeated the mutation")
++			}
++
++			created, err := runtime.scheduling.CreateSession(context.Background(), key.GroupID, key.UserID, "Next")
++			if err != nil || created.SessionID != "new" {
++				t.Fatal("confirmation did not allow a new Open Session")
++			}
++		})
++	}
++}
++
++func TestConfirmationPartialRangeUsesExactAnchoredBoundaries(t *testing.T) {
++	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++	start := time.Date(2030, time.January, 2, 10, 10, 15, 123000000, time.UTC)
++	selected, err := scheduling.NewTimeRange(start, start.Add(95*time.Minute))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	confirmationTestAction(t, runtime, key, callback, "range", "")
++	confirmationTestAction(t, runtime, key, callback, "part", "")
++	confirmationTestAction(t, runtime, key, callback, "start", "1")
++	confirmationTestAction(t, runtime, key, callback, "end", "4")
++
++	state, err := runtime.inputs.Get(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	snapshot, err := runtime.confirmationSnapshot(key, state.FlowID)
++	if err != nil || !snapshot.selected.Start.Equal(start.Add(30*time.Minute)) ||
++		!snapshot.selected.End.Equal(selected.End()) {
++		t.Fatal("partial selection rounded or shifted its anchored boundaries")
++	}
++
++	confirmationTestAction(t, runtime, key, callback, "approve", "")
++	confirmed, exists := repository.session.ConfirmedTime()
++	if !exists || !confirmed.Start().Equal(start.Add(30*time.Minute)) || !confirmed.End().Equal(selected.End()) {
++		t.Fatal("selected exact end was not persisted")
++	}
++
++	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgConfirmCompletedShort) {
++		t.Fatal("confirmation was not acknowledged")
++	}
++}
++
++func TestConfirmationRejectsChangedAvailability(t *testing.T) {
++	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++	start := time.Now().Add(24 * time.Hour)
++	selected, err := scheduling.NewTimeRange(start, start.Add(2*time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	confirmationTestAction(t, runtime, key, callback, "range", "")
++	confirmationTestAction(t, runtime, key, callback, "whole", "")
++
++	shorter, err := scheduling.NewTimeRange(start.Add(time.Hour), start.Add(2*time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	changed, err := scheduling.NewAvailability([]scheduling.TimeRange{shorter})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", changed); err != nil {
++		t.Fatal(err)
++	}
++
++	confirmationTestAction(t, runtime, key, callback, "approve", "")
++	if repository.session.Status() != scheduling.SessionOpen ||
++		messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgConfirmOutdated) {
++		t.Fatal("stale selection was confirmed")
++	}
++
++	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
++		t.Fatal("outdated confirmation remained active")
++	}
++
++	if !strings.Contains(messenger.edits[len(messenger.edits)-1].Text, "Availability has changed") {
++		t.Fatal("outdated confirmation did not direct the user to fresh results")
++	}
++}
++
++func TestConfirmationBoundariesCoverLargeIntervals(t *testing.T) {
++	selected := scheduling.TimeRangeDTO{
++		Start: time.Date(1, time.January, 1, 0, 0, 1, 123, time.UTC),
++		End:   time.Date(9999, time.December, 31, 23, 59, 59, 456, time.UTC),
++	}
++	last := boundaryLast(selected)
++	if last < 100000000 || !boundaryAt(selected, last).Equal(selected.End) {
++		t.Fatal("large range lost its exact final boundary")
++	}
++
++	index := lastConfirmationStart(selected)
++	if boundaryAt(selected, index).Add(30 * time.Minute).After(selected.End) {
++		t.Fatal("last start boundary permits less than 30 minutes")
++	}
++}
++
++func TestConfirmationReplacesInputOnlyAfterApproval(t *testing.T) {
++	runtime, repository, _, key, callback := availabilityTestRuntime(t)
++	start := time.Now().Add(24 * time.Hour)
++	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "availability:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	original, err := runtime.inputs.Get(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	pendingID := int64(2)
++	pending, err := runtime.inputs.GetReplacement(key, original.FlowID, pendingID)
++	if err != nil || pending.Operation != flowConfirm {
++		t.Fatal("confirmation did not request replacement of the existing editor")
++	}
++
++	current, err := runtime.inputs.Get(key)
++	if err != nil || current.FlowID != original.FlowID || current.Operation != flowAvailability {
++		t.Fatal("replacement request changed the existing editor")
++	}
++
++	callback.CallbackQuery.Data = "flow:replace_yes:" + original.FlowID
++	callback.CallbackQuery.Message.Message.ID = int(pendingID)
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	current, err = runtime.inputs.Get(key)
++	if err != nil || current.Operation != flowConfirm || current.FlowID == original.FlowID {
++		t.Fatal("approved replacement did not start confirmation")
++	}
++}
++
++func TestConfirmationResumeAfterScreenFailure(t *testing.T) {
++	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++	start := time.Now().Add(24 * time.Hour)
++	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	messenger.editError = errors.New("delivery failed")
++	oldButton := confirmationTestAction(t, runtime, key, callback, "range", "")
++	if !strings.Contains(messenger.callbacks[len(messenger.callbacks)-1].Text, "/resume") {
++		t.Fatal("failed confirmation screen did not explain how to resume")
++	}
++
++	messenger.editError = nil
++	command := testGroupMessage(-10, 20)
++	command.Message.Text = "/resume"
++	runtime.handleUpdate(context.Background(), key.GroupID, command)
++	state, err := runtime.inputs.Get(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	snapshot, err := runtime.confirmationSnapshot(key, state.FlowID)
++	if err != nil || snapshot.view != "choice" {
++		t.Fatal("resume did not restore confirmation selection")
++	}
++
++	callback.CallbackQuery.Data = oldButton
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgFlowUnavailable) {
++		t.Fatal("old confirmation button remained valid after resume")
++	}
++}
++
++func TestConfirmationFinalFailureCanBeRetried(t *testing.T) {
++	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++	start := time.Now().Add(24 * time.Hour)
++	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	confirmationTestAction(t, runtime, key, callback, "range", "")
++	confirmationTestAction(t, runtime, key, callback, "whole", "")
++
++	repository.updateError = errors.New("database unavailable")
++	before := len(messenger.messages)
++	confirmationTestAction(t, runtime, key, callback, "approve", "")
++	if repository.session.Status() != scheduling.SessionOpen || len(messenger.messages) != before {
++		t.Fatal("failed confirmation mutated or announced a result")
++	}
++
++	if _, err := runtime.inputs.Get(key); err != nil {
++		t.Fatal("temporary persistence failure discarded confirmation")
++	}
++
++	repository.updateError = nil
++	confirmationTestAction(t, runtime, key, callback, "approve", "")
++	if repository.session.Status() != scheduling.SessionConfirmed {
++		t.Fatal("confirmation could not be retried")
++	}
++}
++
++func TestConfirmationSelectionEnforcesMinimumAndPage(t *testing.T) {
++	start := time.Date(2030, time.January, 1, 12, 7, 30, 0, time.UTC)
++	selected := scheduling.TimeRangeDTO{
++		Start: start,
++		End:   start.Add(55 * time.Minute),
++	}
++	flow := &confirmationFlow{
++		view: "start",
++		common: scheduling.CommonAvailabilityDTO{
++			Ranges: []scheduling.TimeRangeDTO{selected},
++		},
++	}
++
++	if lastConfirmationStart(selected) != 0 || boundaryLast(selected) != 2 {
++		t.Fatal("incomplete final slot produced an invalid start")
++	}
++
++	err := changeConfirmation(
++		flow,
++		"start",
++		"1",
++		scheduling.TimeRangeDTO{},
++		scheduling.CommonAvailabilityDTO{},
++	)
++	if err == nil {
++		t.Fatal("start leaving less than 30 minutes was accepted")
++	}
++
++	err = changeConfirmation(
++		flow,
++		"start",
++		"0",
++		scheduling.TimeRangeDTO{},
++		scheduling.CommonAvailabilityDTO{},
++	)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	snapshot := confirmationSnapshot{
++		view:       flow.view,
++		page:       flow.page,
++		common:     flow.common,
++		startIndex: flow.startIndex,
++	}
++	result, err := confirmationSelection(snapshot, "end", "2")
++	if err != nil || !result.Start.Equal(start) || !result.End.Equal(selected.End) {
++		t.Fatal("exact unaligned end was not offered")
++	}
++
++	if _, err := confirmationSelection(snapshot, "end", "7"); err == nil {
++		t.Fatal("an end boundary absent from the current page was accepted")
++	}
++}
++
++func TestConfirmationRechecksMembershipAtApproval(t *testing.T) {
++	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++	start := time.Now().Add(24 * time.Hour)
++	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	confirmationTestAction(t, runtime, key, callback, "range", "")
++	confirmationTestAction(t, runtime, key, callback, "whole", "")
++
++	lookup := runtime.authorizer.members.(*testMemberLookup)
++	lookup.members[20] = testMember(models.ChatMemberTypeLeft, false)
++	confirmationTestAction(t, runtime, key, callback, "approve", "")
++	if repository.session.Status() != scheduling.SessionOpen ||
++		messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgMembershipRequired) {
++		t.Fatal("confirmation did not recheck current membership")
++	}
++}
++
++func TestConfirmationReviewPaginatesTimeZonesWithWarning(t *testing.T) {
++	start := time.Date(2030, time.January, 1, 23, 0, 0, 0, time.UTC)
++	snapshot := confirmationSnapshot{
++		revision: 1,
++		view:     "review",
++		page:     1,
++		title:    "Meeting",
++		selected: scheduling.TimeRangeDTO{
++			Start: start,
++			End:   start.Add(90 * time.Minute),
++		},
++		common: scheduling.CommonAvailabilityDTO{
++			SubmissionCount: 7,
++			TimeZones: []string{
++				"America/Chicago",
++				"America/Los_Angeles",
++				"America/New_York",
++				"Asia/Kolkata",
++				"Asia/Seoul",
++				"Asia/Tokyo",
++				"Europe/London",
++			},
++		},
++	}
++	view := renderConfirmation(ChatGroup{}, "flow", snapshot)
++	if !strings.Contains(view.text, "Meeting") || !strings.Contains(view.text, "Submissions included: 7") ||
++		!strings.Contains(view.text, "Europe/London") || !strings.Contains(view.text, "1h 30m") ||
++		!strings.Contains(view.text, "irreversible") || !validKeyboard(view.keyboard) {
++		t.Fatalf("confirmation continuation omitted context: %q", view.text)
++	}
++}
++
++func TestConfirmationPreservesDeletionAndPendingReplacements(t *testing.T) {
++	manager := NewInputStateManager()
++	now := time.Now()
++	manager.now = func() time.Time { return now }
++
++	deleteKey := InputKey{
++		GroupID: "group",
++		UserID:  "delete",
++	}
++	deleteState, err := manager.Start(deleteKey, InputState{
++		Operation: flowDelete,
++		SessionID: "session",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := manager.SetReplacement(deleteKey, inputReplacement{
++		FlowID:          deleteState.FlowID,
++		PromptMessageID: 10,
++		Operation:       flowRename,
++		SessionID:       "session",
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	editKey := InputKey{
++		GroupID: "group",
++		UserID:  "editor",
++	}
++	editState, err := manager.Start(editKey, InputState{
++		Operation: flowAvailability,
++		SessionID: "session",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := manager.SetReplacement(editKey, inputReplacement{
++		FlowID:          editState.FlowID,
++		PromptMessageID: 20,
++		Operation:       flowDelete,
++		SessionID:       "session",
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	manager.InvalidateSessionOperations("group", "session", flowAvailability, flowRename, flowWithdraw, flowConfirm)
++	preserved, err := manager.Get(deleteKey)
++	if err != nil || preserved.FlowID != deleteState.FlowID || preserved.Operation != flowDelete {
++		t.Fatal("valid deletion input was invalidated")
++	}
++
++	if manager.HasReplacement(deleteKey, deleteState.FlowID) {
++		t.Fatal("invalid pending rename was retained")
++	}
++
++	if _, err := manager.Get(editKey); !errors.Is(err, ErrInputNotFound) {
++		t.Fatal("invalid availability input was retained")
++	}
++
++	_, err = manager.Start(editKey, InputState{
++		Operation: flowCreate,
++	})
++	if !errors.Is(err, ErrInputAlreadyActive) {
++		t.Fatal("a new flow silently discarded the pending deletion")
++	}
++
++	pending, err := manager.GetReplacementForAction(editKey, editState.FlowID, 20)
++	if err != nil || !pending.orphaned || pending.Operation != flowDelete {
++		t.Fatal("valid pending deletion was lost")
++	}
++
++	now = now.Add(inputStateTimeout - time.Second)
++	if _, err := manager.GetReplacementForAction(editKey, editState.FlowID, 20); err != nil {
++		t.Fatal("valid pending deletion did not count activity")
++	}
++
++	now = now.Add(2 * time.Second)
++	newState, err := manager.ConfirmReplacement(editKey, editState.FlowID, 20, InputState{
++		Operation: flowDelete,
++		SessionID: "session",
++	})
++	if err != nil || newState.Operation != flowDelete || newState.FlowID == editState.FlowID {
++		t.Fatal("pending deletion could not be started after the original input was invalidated")
++	}
++}
++
++func TestConfirmationPendingDeletionRemainsActionable(t *testing.T) {
++	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++	start := time.Now().Add(24 * time.Hour)
++	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "availability:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	original, err := runtime.inputs.Get(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "delete:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	pendingID := int64(len(messenger.messages))
++
++	otherKey := InputKey{
++		GroupID: key.GroupID,
++		UserID:  "telegram:21",
++	}
++	callback.CallbackQuery.From.ID = 21
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), otherKey.GroupID, callback)
++	confirmationTestAction(t, runtime, otherKey, callback, "range", "")
++	confirmationTestAction(t, runtime, otherKey, callback, "whole", "")
++	confirmationTestAction(t, runtime, otherKey, callback, "approve", "")
++
++	callback.CallbackQuery.From.ID = 20
++	callback.CallbackQuery.Data = "flow:replace_yes:" + original.FlowID
++	callback.CallbackQuery.Message.Message.ID = int(pendingID)
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	active, err := runtime.inputs.Get(key)
++	if err != nil || active.Operation != flowDelete || active.SessionID != "session" {
++		t.Fatal("pending deletion could not continue after session confirmation")
++	}
++
++	callback.CallbackQuery.Data = "flow:delete:" + active.FlowID
++	callback.CallbackQuery.Message.Message.ID = int(active.PromptMessageID)
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	if repository.session != nil {
++		t.Fatal("preserved deletion could not delete the confirmed session")
++	}
++}
++
++func TestConfirmationResultUsesPersistedSession(t *testing.T) {
++	for _, testCase := range []struct {
++		name         string
++		refreshError bool
++	}{
++		{
++			name: "renamed session",
++		},
++		{
++			name:         "refresh failure",
++			refreshError: true,
++		},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++			start := time.Now().Add(24 * time.Hour)
++			selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++			if err != nil {
++				t.Fatal(err)
++			}
++
++			if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++				t.Fatal(err)
++			}
++
++			callback.CallbackQuery.Data = "confirm:session"
++			runtime.handleUpdate(context.Background(), key.GroupID, callback)
++			confirmationTestAction(t, runtime, key, callback, "range", "")
++			confirmationTestAction(t, runtime, key, callback, "whole", "")
++
++			if err := repository.session.SetTitle("Updated title"); err != nil {
++				t.Fatal(err)
++			}
++			if testCase.refreshError {
++				repository.confirmedGetError = errors.New("refresh failed")
++			}
++
++			before := len(messenger.messages)
++			confirmationTestAction(t, runtime, key, callback, "approve", "")
++			if len(messenger.messages) != before+1 {
++				t.Fatal("confirmation result was not delivered")
++			}
++
++			text := messenger.messages[before].Text
++			if strings.Contains(text, "Meeting") {
++				t.Fatalf("result used stale input-state title: %q", text)
++			}
++
++			if !testCase.refreshError && (!strings.Contains(text, "Updated title") ||
++				!strings.Contains(text, "Confirmed")) {
++				t.Fatalf("result did not describe the confirmed session: %q", text)
++			}
++
++			if testCase.refreshError && text != message(LanguageEnglish, msgConfirmCompletedShort) {
++				t.Fatalf("refresh failure did not use a neutral acknowledgement: %q", text)
++			}
++		})
++	}
++}
++
++func TestConfirmationPendingReplacementExpiryAndCancellation(t *testing.T) {
++	manager := NewInputStateManager()
++	now := time.Now()
++	manager.now = func() time.Time { return now }
++	key := InputKey{
++		GroupID: "group",
++		UserID:  "user",
++	}
++	state, err := manager.Start(key, InputState{
++		Operation: flowRename,
++		SessionID: "session",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := manager.SetReplacement(key, inputReplacement{
++		FlowID:          state.FlowID,
++		PromptMessageID: 5,
++		Operation:       flowDelete,
++		SessionID:       "session",
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	manager.InvalidateSessionOperations("group", "session", flowRename, flowConfirm, flowAvailability, flowWithdraw)
++	now = now.Add(inputStateTimeout)
++	if _, err := manager.GetReplacementForAction(key, state.FlowID, 5); !errors.Is(err, ErrInputOutdated) {
++		t.Fatal("expired pending replacement remained actionable")
++	}
++
++	if manager.CancelOrphanedReplacement(key) {
++		t.Fatal("expired pending replacement was reported as active")
++	}
++
++	if _, err := manager.Start(key, InputState{Operation: flowCreate}); err != nil {
++		t.Fatal("expired pending replacement blocked a new flow")
++	}
++}
++
++func TestConfirmationCancellationDescribesInputOnly(t *testing.T) {
++	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++	start := time.Now().Add(24 * time.Hour)
++	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	state, err := runtime.inputs.Get(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	snapshot, err := runtime.confirmationSnapshot(key, state.FlowID)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	view := renderConfirmation(ChatGroup{}, state.FlowID, snapshot)
++	found := false
++	for _, row := range view.keyboard {
++		for _, item := range row {
++			if item.Text == message(LanguageEnglish, msgConfirmCancel) {
++				found = true
++			}
++		}
++	}
++	if !found {
++		t.Fatal("confirmation cancellation button did not describe the process")
++	}
++
++	confirmationTestAction(t, runtime, key, callback, "cancel", "")
++	if messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgConfirmCancelled) ||
++		repository.session.Status() != scheduling.SessionOpen {
++		t.Fatal("cancelling input implied or performed a session cancellation")
++	}
++}
++
++func TestConfirmationOffAcknowledgesFailedResultEdit(t *testing.T) {
++	runtime, repository, messenger, key, callback := availabilityTestRuntime(t)
++	group := runtime.chats.(*testRuntimeChats).groups[-10]
++	group.NotificationMode = NotificationOff
++	runtime.chats.(*testRuntimeChats).groups[-10] = group
++
++	start := time.Now().Add(24 * time.Hour)
++	selected, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{selected})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
++		t.Fatal(err)
++	}
++
++	callback.CallbackQuery.Data = "confirm:session"
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	confirmationTestAction(t, runtime, key, callback, "range", "")
++	confirmationTestAction(t, runtime, key, callback, "whole", "")
++
++	messenger.editError = errors.New("result edit failed")
++	before := len(messenger.messages)
++	button := confirmationTestAction(t, runtime, key, callback, "approve", "")
++	if repository.session.Status() != scheduling.SessionConfirmed || len(messenger.messages) != before ||
++		messenger.callbacks[len(messenger.callbacks)-1].Text != message(LanguageEnglish, msgConfirmCompletedShort) {
++		t.Fatal("failed result edit concealed confirmation or sent an announcement")
++	}
++
++	writes := repository.updates
++	callback.CallbackQuery.Data = button
++	runtime.handleUpdate(context.Background(), key.GroupID, callback)
++	if repository.updates != writes {
++		t.Fatal("failed result edit allowed confirmation to be repeated")
++	}
++}
++
++func TestPendingDeletionIsRemovedWhenSessionIsDeleted(t *testing.T) {
++	manager := NewInputStateManager()
++	key := InputKey{
++		GroupID: "group",
++		UserID:  "user",
++	}
++	state, err := manager.Start(key, InputState{
++		Operation: flowAvailability,
++		SessionID: "session",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	err = manager.SetReplacement(key, inputReplacement{
++		FlowID:          state.FlowID,
++		PromptMessageID: 10,
++		Operation:       flowDelete,
++		SessionID:       "session",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	manager.InvalidateSessionOperations("group", "session", flowAvailability)
++	manager.InvalidateSession("group", "session")
++	if manager.HasReplacement(key, state.FlowID) {
++		t.Fatal("deletion retained a pending replacement for the deleted session")
++	}
++}

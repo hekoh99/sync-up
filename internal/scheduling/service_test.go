@@ -108,6 +108,41 @@ func (r *serviceTestRepository) FindOpenByGroup(ctx context.Context, groupID str
 	return nil, nil
 }
 
+func (r *serviceTestRepository) FindOpenSessionRecoveryTargets(ctx context.Context) ([]OpenSessionRecoveryTarget, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if r.failure != nil {
+		return nil, r.failure
+	}
+
+	targets := make([]OpenSessionRecoveryTarget, 0)
+
+	for _, session := range r.sessions {
+		if session.Status() != SessionOpen {
+			continue
+		}
+
+		target := OpenSessionRecoveryTarget{
+			GroupID:      session.GroupID(),
+			SessionID:    session.ID(),
+			SubmitterIDs: make([]string, 0),
+		}
+
+		for _, submission := range session.Submissions() {
+			target.SubmitterIDs = append(target.SubmitterIDs, submission.UserID())
+		}
+
+		targets = append(targets, target)
+	}
+
+	return targets, nil
+}
+
 func (r *serviceTestRepository) Delete(ctx context.Context, id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -663,7 +698,7 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 	})
 
 	beforeSubmission := clockCalls
-	if err := service.SubmitAvailability(ctx, "id", "group", "a", "UTC", availability); err != nil {
+	if _, err := service.SubmitAvailability(ctx, "id", "group", "a", "UTC", availability); err != nil {
 		t.Fatal(err)
 	}
 
@@ -688,7 +723,8 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 	}
 
 	common, err = service.GetCommonAvailability(ctx, "id", "group", nil)
-	if err != nil || common.SubmissionCount != 1 || !common.HasCommonAvailability || len(common.Ranges) != 1 || !common.Ranges[0].Start.Equal(oneHour.Start()) {
+	if err != nil || common.SubmissionCount != 1 || !common.HasCommonAvailability || len(common.Ranges) != 1 ||
+		!common.Ranges[0].Start.Equal(oneHour.Start()) || len(common.TimeZones) != 1 || common.TimeZones[0] != "UTC" {
 		t.Fatalf("default minimum: %+v, %v", common, err)
 	}
 
@@ -704,23 +740,29 @@ func TestServiceAvailabilityManagement(t *testing.T) {
 		t.Fatalf("filtered overlap: %+v, %v", common, err)
 	}
 
-	requireErrorKind(t, service.SubmitAvailability(ctx, "id", "group", "b", "UTC", Availability{}), InvalidInput)
+	_, err = service.SubmitAvailability(ctx, "id", "group", "b", "UTC", Availability{})
+
+	requireErrorKind(t, err, InvalidInput)
 	pastOnly, _ := NewAvailability([]TimeRange{past})
-	if err := service.SubmitAvailability(ctx, "id", "group", "b", "UTC", pastOnly); err != nil {
+	if _, err := service.SubmitAvailability(ctx, "id", "group", "b", "Asia/Seoul", pastOnly); err != nil {
 		t.Fatal(err)
 	}
 
 	common, err = service.GetCommonAvailability(ctx, "id", "group", &zero)
-	if err != nil || common.SubmissionCount != 2 || common.HasCommonAvailability || len(common.Ranges) != 0 {
+	if err != nil || common.SubmissionCount != 2 || common.HasCommonAvailability || len(common.Ranges) != 0 ||
+		len(common.TimeZones) != 2 || common.TimeZones[0] != "Asia/Seoul" || common.TimeZones[1] != "UTC" {
 		t.Fatalf("past-only submission: %+v, %v", common, err)
 	}
 
-	requireErrorKind(t, service.SubmitAvailability(ctx, "id", "other-group", "outsider", "UTC", availability), Forbidden)
-	requireErrorKind(t, service.SubmitAvailability(ctx, "missing", "group", "a", "UTC", availability), NotFound)
+	_, err = service.SubmitAvailability(ctx, "id", "other-group", "outsider", "UTC", availability)
+
+	requireErrorKind(t, err, Forbidden)
+	_, err = service.SubmitAvailability(ctx, "missing", "group", "a", "UTC", availability)
+	requireErrorKind(t, err, NotFound)
 
 	failure := errors.New("storage unavailable")
 	repository.failure = failure
-	err = service.SubmitAvailability(ctx, "id", "group", "a", "UTC", pastOnly)
+	_, err = service.SubmitAvailability(ctx, "id", "group", "a", "UTC", pastOnly)
 	requireErrorKind(t, err, Internal)
 
 	if !errors.Is(err, failure) {
@@ -743,26 +785,27 @@ func TestWithdrawAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := groupUseCaseService(t, repository)
-	requireErrorKind(t, service.WithdrawAvailability(ctx, "session", "other-group", "user"), Forbidden)
-	if err := service.WithdrawAvailability(ctx, "session", "group", "user"); err != nil {
-		t.Fatal(err)
+	_, err := service.WithdrawAvailability(ctx, "session", "other-group", "user")
+	requireErrorKind(t, err, Forbidden)
+	if removed, err := service.WithdrawAvailability(ctx, "session", "group", "user"); err != nil || !removed {
+		t.Fatalf("withdrawal = %v, %v", removed, err)
 	}
 	mine, err := service.GetMyAvailability(ctx, "session", "group", "user")
 	if err != nil || mine != nil {
 		t.Fatalf("withdrawal retained submission or time zone: %+v, %v", mine, err)
 	}
-	if err := service.WithdrawAvailability(ctx, "session", "group", "user"); err != nil {
-		t.Fatalf("repeated withdrawal: %v", err)
+	if removed, err := service.WithdrawAvailability(ctx, "session", "group", "user"); err != nil || removed {
+		t.Fatalf("repeated withdrawal = %v, %v", removed, err)
 	}
-	if err := service.WithdrawAvailability(ctx, "session", "group", "other"); err != nil {
-		t.Fatal(err)
+	if removed, err := service.WithdrawAvailability(ctx, "session", "group", "other"); err != nil || !removed {
+		t.Fatalf("other withdrawal = %v, %v", removed, err)
 	}
 	details, err := service.GetSession(ctx, "session", "group")
 	if err != nil || details.Status != string(SessionOpen) || len(details.Submissions) != 0 {
 		t.Fatal("last withdrawal changed Session existence or member access")
 	}
 	availability := session.Submissions()[0].Availability()
-	if err := service.SubmitAvailability(ctx, "session", "group", "user", "Asia/Seoul", availability); err != nil {
+	if _, err := service.SubmitAvailability(ctx, "session", "group", "user", "Asia/Seoul", availability); err != nil {
 		t.Fatal(err)
 	}
 	mine, err = service.GetMyAvailability(ctx, "session", "group", "user")
@@ -772,9 +815,12 @@ func TestWithdrawAvailability(t *testing.T) {
 	if err := repository.Create(ctx, groupUseCaseSession(t, "confirmed", "group", true, "user")); err != nil {
 		t.Fatal(err)
 	}
-	requireErrorKind(t, service.WithdrawAvailability(ctx, "confirmed", "group", "user"), InvalidState)
-	requireErrorKind(t, service.WithdrawAvailability(ctx, "confirmed", "group", "missing"), InvalidState)
-	requireErrorKind(t, service.WithdrawAvailability(ctx, "missing", "group", "user"), NotFound)
+	_, err = service.WithdrawAvailability(ctx, "confirmed", "group", "user")
+	requireErrorKind(t, err, InvalidState)
+	_, err = service.WithdrawAvailability(ctx, "confirmed", "group", "missing")
+	requireErrorKind(t, err, InvalidState)
+	_, err = service.WithdrawAvailability(ctx, "missing", "group", "user")
+	requireErrorKind(t, err, NotFound)
 }
 
 // Group departure and Session deletion.
@@ -783,13 +829,13 @@ func TestHandleMemberDeparture(t *testing.T) {
 	ctx := context.Background()
 	repository := &serviceTestRepository{sessions: make(map[string]*Session)}
 	service := groupUseCaseService(t, repository)
-	if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+	if _, err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
 		t.Fatal(err)
 	}
 	if err := repository.Create(ctx, groupUseCaseSession(t, "history", "group", true, "user")); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+	if _, err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
 		t.Fatal(err)
 	}
 	for _, session := range []*Session{
@@ -800,11 +846,11 @@ func TestHandleMemberDeparture(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := service.HandleMemberDeparture(ctx, "group", "missing"); err != nil {
+	if _, err := service.HandleMemberDeparture(ctx, "group", "missing"); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+		if _, err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -821,7 +867,7 @@ func TestHandleMemberDeparture(t *testing.T) {
 			t.Fatalf("departure affected %s: %v", id, err)
 		}
 	}
-	if err := service.HandleMemberDeparture(ctx, "group", "other"); err != nil {
+	if _, err := service.HandleMemberDeparture(ctx, "group", "other"); err != nil {
 		t.Fatal(err)
 	}
 	stored, err = repository.Get(ctx, "open")
@@ -876,7 +922,7 @@ func TestServiceGroupBoundaryAndLifecycle(t *testing.T) {
 
 	r, _ := NewTimeRange(now, now.Add(30*time.Minute))
 	availability, _ := NewAvailability([]TimeRange{r})
-	if err := service.SubmitAvailability(ctx, "session", "group", "submitter", "Asia/Seoul", availability); err != nil {
+	if _, err := service.SubmitAvailability(ctx, "session", "group", "submitter", "Asia/Seoul", availability); err != nil {
 		t.Fatal(err)
 	}
 
@@ -888,7 +934,8 @@ func TestServiceGroupBoundaryAndLifecycle(t *testing.T) {
 	requireErrorKind(t, err, Forbidden)
 	requireErrorKind(t, service.UpdateTitle(ctx, "session", "other-group", "Changed"), Forbidden)
 	requireErrorKind(t, service.UpdateTimeZone(ctx, "session", "other-group", "submitter", "UTC"), Forbidden)
-	requireErrorKind(t, service.SubmitAvailability(ctx, "session", "other-group", "submitter", "UTC", Availability{}), Forbidden)
+	_, err = service.SubmitAvailability(ctx, "session", "other-group", "submitter", "UTC", Availability{})
+	requireErrorKind(t, err, Forbidden)
 	requireErrorKind(t, service.ConfirmSession(ctx, "session", "other-group", r), Forbidden)
 
 	common, err := service.GetCommonAvailability(ctx, "session", "group", nil)
@@ -903,7 +950,8 @@ func TestServiceGroupBoundaryAndLifecycle(t *testing.T) {
 
 	requireErrorKind(t, service.UpdateTitle(ctx, "session", "group", "Changed"), InvalidState)
 	requireErrorKind(t, service.UpdateTimeZone(ctx, "session", "group", "submitter", "UTC"), InvalidState)
-	requireErrorKind(t, service.SubmitAvailability(ctx, "session", "group", "submitter", "UTC", availability), InvalidState)
+	_, err = service.SubmitAvailability(ctx, "session", "group", "submitter", "UTC", availability)
+	requireErrorKind(t, err, InvalidState)
 	requireErrorKind(t, service.ConfirmSession(ctx, "session", "group", r), InvalidState)
 
 	details, err = service.GetSession(ctx, "session", "group")
@@ -934,7 +982,8 @@ func TestOpenSessionUseCasesRejectWrongGroupLookup(t *testing.T) {
 	})
 	_, err := service.GetOpenSession(ctx, "group")
 	requireErrorKind(t, err, Forbidden)
-	requireErrorKind(t, service.HandleMemberDeparture(ctx, "group", "user"), Forbidden)
+	_, err = service.HandleMemberDeparture(ctx, "group", "user")
+	requireErrorKind(t, err, Forbidden)
 	if calls != 0 {
 		t.Fatal("departure attempted to update another Group's Session")
 	}
@@ -970,7 +1019,8 @@ func TestServiceConcurrentAvailabilitySubmissions(t *testing.T) {
 		"b",
 	} {
 		go func() {
-			results <- service.SubmitAvailability(ctx, "id", "group", id, "UTC", availability)
+			_, err := service.SubmitAvailability(ctx, "id", "group", id, "UTC", availability)
+			results <- err
 		}()
 	}
 
@@ -1064,7 +1114,7 @@ func TestSubmitAvailabilityRetryDoesNotUseClock(t *testing.T) {
 
 	r, _ := NewTimeRange(now.Add(-2*time.Hour), now.Add(-time.Hour))
 	availability, _ := NewAvailability([]TimeRange{r})
-	err = service.SubmitAvailability(ctx, "session", "group", "user", "Asia/Seoul", availability)
+	_, err = service.SubmitAvailability(ctx, "session", "group", "user", "Asia/Seoul", availability)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1077,6 +1127,114 @@ func TestSubmitAvailabilityRetryDoesNotUseClock(t *testing.T) {
 	got := submission.Availability()
 	if clockCalls != 0 || submission.TimeZone() != "Asia/Seoul" || len(got.Ranges()) != 1 || got.Ranges()[0] != r {
 		t.Fatal("retry depended on the clock or lost the complete replacement submission")
+	}
+}
+
+func TestMutationResultsFollowSuccessfulUpdate(t *testing.T) {
+	ctx := context.Background()
+	repository := &serviceTestRepository{sessions: make(map[string]*Session)}
+	session := groupUseCaseSession(t, "session", "group", false)
+	if err := repository.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+
+	availableRange, _ := NewTimeRange(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2030, 1, 1, 1, 0, 0, 0, time.UTC))
+	availability, _ := NewAvailability([]TimeRange{availableRange})
+
+	// Simulate a retry after another write changes the submission's existence.
+	firstAttempt := true
+	retryingRepository := &groupUseCaseRepository{
+		SessionRepository: repository,
+		update: func(ctx context.Context, id string, change func(*Session) error) error {
+			if firstAttempt {
+				firstAttempt = false
+				snapshot, err := repository.Get(ctx, id)
+				if err != nil {
+					return err
+				}
+
+				if err := change(snapshot); err != nil {
+					return err
+				}
+
+				if err := repository.Update(ctx, id, func(current *Session) error {
+					return current.SubmitAvailability("user", "UTC", availability)
+				}); err != nil {
+					return err
+				}
+			}
+
+			return repository.Update(ctx, id, change)
+		},
+	}
+	service := groupUseCaseService(t, retryingRepository)
+
+	replaced, err := service.SubmitAvailability(ctx, "session", "group", "user", "UTC", availability)
+	if err != nil || !replaced {
+		t.Fatalf("replacement result = %v, %v; want true, nil", replaced, err)
+	}
+
+	removed, err := service.HandleMemberDepartureFromSession(ctx, "session", "group", "user")
+	if err != nil || !removed {
+		t.Fatalf("departure result = %v, %v; want true, nil", removed, err)
+	}
+
+	removed, err = service.HandleMemberDepartureFromSession(ctx, "session", "group", "user")
+	if err != nil || removed {
+		t.Fatalf("repeated departure result = %v, %v; want false, nil", removed, err)
+	}
+
+	if err := repository.Update(ctx, "session", func(current *Session) error {
+		return current.SubmitAvailability("user", "UTC", availability)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	retryingRepository.update = func(ctx context.Context, id string, change func(*Session) error) error {
+		snapshot, err := repository.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+
+		if err := change(snapshot); err != nil {
+			return err
+		}
+
+		if err := repository.Update(ctx, id, func(current *Session) error {
+			return current.RemoveAvailability("user")
+		}); err != nil {
+			return err
+		}
+
+		return repository.Update(ctx, id, change)
+	}
+
+	removed, err = service.HandleMemberDepartureFromSession(ctx, "session", "group", "user")
+	if err != nil || removed {
+		t.Fatalf("retried departure result = %v, %v; want false, nil", removed, err)
+	}
+
+	if err := repository.Update(ctx, "session", func(current *Session) error {
+		return current.SubmitAvailability("user", "UTC", availability)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err = service.WithdrawAvailability(ctx, "session", "group", "user")
+	if err != nil || removed {
+		t.Fatalf("retried withdrawal result = %v, %v; want false, nil", removed, err)
+	}
+
+	repository.failure = errors.New("write failed")
+	retryingRepository.update = nil
+	replaced, err = service.SubmitAvailability(ctx, "session", "group", "user", "UTC", availability)
+	if err == nil || replaced {
+		t.Fatalf("failed write result = %v, %v; want false and error", replaced, err)
+	}
+
+	removed, err = service.WithdrawAvailability(ctx, "session", "group", "user")
+	if err == nil || removed {
+		t.Fatalf("failed withdrawal result = %v, %v; want false and error", removed, err)
 	}
 }
 
@@ -1111,7 +1269,7 @@ func TestDepartureRemainsBoundToInitialSession(t *testing.T) {
 					return repository.Update(ctx, id, change)
 				},
 			})
-			if err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
+			if _, err := service.HandleMemberDeparture(ctx, "group", "user"); err != nil {
 				t.Fatal(err)
 			}
 			fresh, err := repository.Get(ctx, "new")
@@ -1147,7 +1305,8 @@ func TestDelayedWithdrawalAndDeletionDoNotTargetReplacement(t *testing.T) {
 		},
 	})
 	requireErrorKind(t, service.DeleteSession(ctx, "old", "group"), NotFound)
-	requireErrorKind(t, service.WithdrawAvailability(ctx, "old", "group", "user"), NotFound)
+	_, err := service.WithdrawAvailability(ctx, "old", "group", "user")
+	requireErrorKind(t, err, NotFound)
 	fresh, err := repository.Get(ctx, "new")
 	if err != nil || fresh.SubmissionCount() != 1 {
 		t.Fatal("delayed request changed the replacement Session")
@@ -1182,9 +1341,9 @@ func TestGroupUseCaseFailuresPreserveStateAndCauses(t *testing.T) {
 			case "get open":
 				_, err = service.GetOpenSession(ctx, "group")
 			case "withdraw":
-				err = service.WithdrawAvailability(ctx, "session", "group", "user")
+				_, err = service.WithdrawAvailability(ctx, "session", "group", "user")
 			case "departure lookup", "departure update":
-				err = service.HandleMemberDeparture(ctx, "group", "user")
+				_, err = service.HandleMemberDeparture(ctx, "group", "user")
 			case "delete lookup", "delete write":
 				err = service.DeleteSession(ctx, "session", "group")
 			}

@@ -85,6 +85,16 @@ func (s *Service) GetOpenSession(ctx context.Context, groupID string) (*SessionD
 	return &result, nil
 }
 
+// GetOpenSessionRecoveryTargets is for trusted membership reconciliation only.
+func (s *Service) GetOpenSessionRecoveryTargets(ctx context.Context) ([]OpenSessionRecoveryTarget, error) {
+	targets, err := s.repository.FindOpenSessionRecoveryTargets(ctx)
+	if err != nil {
+		return nil, serviceRepositoryError("Service.GetOpenSessionRecoveryTargets", err)
+	}
+
+	return targets, nil
+}
+
 // GetGroupSessions includes both current scheduling and confirmed meeting history.
 func (s *Service) GetGroupSessions(ctx context.Context, groupID string) (GroupSessionsDTO, error) {
 	sessions, err := s.repository.FindByGroup(ctx, groupID)
@@ -208,60 +218,97 @@ func (s *Service) GetMyAvailability(ctx context.Context, sessionID, groupID, use
 	return &result, nil
 }
 
+// SubmitAvailability reports whether the successful write replaced
+// an existing submission. The result is meaningful only when err is nil.
 func (s *Service) SubmitAvailability(
 	ctx context.Context,
 	sessionID, groupID, userID, timeZone string,
 	availability Availability,
-) error {
+) (bool, error) {
+	var replaced bool
+
 	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		replaced = false
+
 		if err := requireGroup(session, groupID); err != nil {
 			return err
 		}
 
-		return session.SubmitAvailability(userID, timeZone, availability)
+		_, existed := session.FindSubmissionByUserID(userID)
+		if err := session.SubmitAvailability(userID, timeZone, availability); err != nil {
+			return err
+		}
+
+		replaced = existed
+		return nil
 	})
 	if err != nil {
-		return serviceRepositoryError("Service.SubmitAvailability", err)
+		return false, serviceRepositoryError("Service.SubmitAvailability", err)
 	}
 
-	return nil
+	return replaced, nil
 }
 
-// 사용자가 직접 자기가 제출한 availability를 삭제하는 메서드. Open 상태에서만 가능.
-func (s *Service) WithdrawAvailability(ctx context.Context, sessionID, groupID, userID string) error {
+// WithdrawAvailability reports whether the successful update removed a submission.
+func (s *Service) WithdrawAvailability(ctx context.Context, sessionID, groupID, userID string) (bool, error) {
+	var removed bool
+
 	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		removed = false
+
 		if err := requireGroup(session, groupID); err != nil {
 			return err
 		}
 
-		return session.RemoveAvailability(userID)
+		_, exists := session.FindSubmissionByUserID(userID)
+		if err := session.RemoveAvailability(userID); err != nil {
+			return err
+		}
+
+		removed = exists
+		return nil
 	})
 	if err != nil {
-		return serviceRepositoryError("Service.WithdrawAvailability", err)
+		return false, serviceRepositoryError("Service.WithdrawAvailability", err)
 	}
 
-	return nil
+	return removed, nil
 }
 
 // 사용자가 채팅방을 나갈 때에 대한 처리.
 // HandleMemberDeparture accepts trusted departure events from adapters, which
 // must handle event ordering and reject stale events after a user rejoins.
-// The operation remains bound to the Open Session found by its initial lookup.
-func (s *Service) HandleMemberDeparture(ctx context.Context, groupID, departedUserID string) error {
+// It remains bound to the Open Session found by its initial lookup and reports
+// whether a submission was removed. The result is meaningful only on success.
+func (s *Service) HandleMemberDeparture(ctx context.Context, groupID, departedUserID string) (bool, error) {
 	open, err := s.repository.FindOpenByGroup(ctx, groupID)
 	if err != nil {
-		return serviceRepositoryError("Service.HandleMemberDeparture", err)
+		return false, serviceRepositoryError("Service.HandleMemberDeparture", err)
 	}
 
 	if open == nil {
-		return nil
+		return false, nil
 	}
 
 	if err := requireGroup(open, groupID); err != nil {
-		return err
+		return false, err
 	}
 
-	err = s.repository.Update(ctx, open.ID(), func(session *Session) error {
+	return s.HandleMemberDepartureFromSession(ctx, open.ID(), groupID, departedUserID)
+}
+
+// HandleMemberDepartureFromSession removes a trusted departure from exactly the
+// inspected Session. Missing or confirmed Sessions are successful no-ops.
+// Adapters must establish event freshness before invoking this operation.
+func (s *Service) HandleMemberDepartureFromSession(
+	ctx context.Context,
+	sessionID, groupID, departedUserID string,
+) (bool, error) {
+	var removed bool
+
+	err := s.repository.Update(ctx, sessionID, func(session *Session) error {
+		removed = false
+
 		if err := requireGroup(session, groupID); err != nil {
 			return err
 		}
@@ -270,17 +317,23 @@ func (s *Service) HandleMemberDeparture(ctx context.Context, groupID, departedUs
 			return nil
 		}
 
-		return session.RemoveAvailability(departedUserID)
+		_, existed := session.FindSubmissionByUserID(departedUserID)
+		if err := session.RemoveAvailability(departedUserID); err != nil {
+			return err
+		}
+
+		removed = existed
+		return nil
 	})
 	if err != nil {
 		var classified *Error
 		if errors.As(err, &classified) && classified.Kind == NotFound {
-			return nil
+			return false, nil
 		}
-		return serviceRepositoryError("Service.HandleMemberDeparture", err)
+		return false, serviceRepositoryError("Service.HandleMemberDepartureFromSession", err)
 	}
 
-	return nil
+	return removed, nil
 }
 
 // GetCommonAvailability uses a one-hour minimum when minimumDuration is nil.
@@ -313,6 +366,17 @@ func (s *Service) GetCommonAvailability(
 	}
 
 	common := session.CommonAvailability(s.now())
+	zones := make(map[string]struct{})
+	for _, submission := range session.Submissions() {
+		zones[submission.TimeZone()] = struct{}{}
+	}
+
+	timeZones := make([]string, 0, len(zones))
+	for zone := range zones {
+		timeZones = append(timeZones, zone)
+	}
+	sort.Strings(timeZones)
+
 	ranges := common.Ranges()
 	filtered := make([]TimeRangeDTO, 0, len(ranges))
 
@@ -324,6 +388,7 @@ func (s *Service) GetCommonAvailability(
 
 	return CommonAvailabilityDTO{
 		SubmissionCount:       session.SubmissionCount(),
+		TimeZones:             timeZones,
 		HasCommonAvailability: !common.IsEmpty(),
 		Ranges:                filtered,
 	}, nil

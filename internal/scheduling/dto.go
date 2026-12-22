@@ -33,11 +33,20 @@ type AvailabilitySubmissionDTO struct {
 
 type CommonAvailabilityDTO struct {
 	SubmissionCount int
+	// TimeZones contains the distinct zones of the submissions used in this calculation.
+	TimeZones []string
 	// HasCommonAvailability reports whether current or future common availability
 	// exists before minimum-duration filtering. It may be true when Ranges is empty.
 	HasCommonAvailability bool
 	// Ranges contains common availability after minimum-duration filtering.
 	Ranges []TimeRangeDTO
+}
+
+// OpenSessionRecoveryTarget identifies one Open Session and its submitters.
+type OpenSessionRecoveryTarget struct {
+	GroupID      string
+	SessionID    string
+	SubmitterIDs []string
 }
 
 type GroupSessionsDTO struct {

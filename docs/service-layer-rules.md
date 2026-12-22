@@ -93,13 +93,15 @@ strings; `availability` is an `Availability`, `selected` a `TimeRange`, and
 | `CreateSession` | `groupID, creatorID, title` | `SessionCreationDTO` |
 | `GetSession` | `sessionID, groupID` | `SessionDetailsDTO` |
 | `GetOpenSession` | `groupID` | `*SessionDetailsDTO`; nil if absent. |
+| `GetOpenSessionRecoveryTargets` | None | Open Session Group IDs, Session IDs, and submitter IDs, for trusted recovery. |
 | `GetGroupSessions` | `groupID` | `GroupSessionsDTO` |
 | `UpdateTitle` | `sessionID, groupID, title` | None. |
 | `UpdateTimeZone` | `sessionID, groupID, userID, timeZone` | None. |
 | `GetMyAvailability` | `sessionID, groupID, userID` | `*AvailabilitySubmissionDTO`; nil if absent. |
-| `SubmitAvailability` | `sessionID, groupID, userID, timeZone, availability` | None. |
-| `WithdrawAvailability` | `sessionID, groupID, userID` | None. |
-| `HandleMemberDeparture` | `groupID, departedUserID` | None. |
+| `SubmitAvailability` | `sessionID, groupID, userID, timeZone, availability` | Whether the successful write replaced an existing submission. |
+| `WithdrawAvailability` | `sessionID, groupID, userID` | Whether the successful update removed a submission. |
+| `HandleMemberDeparture` | `groupID, departedUserID` | Whether a submission was removed. |
+| `HandleMemberDepartureFromSession` | `sessionID, groupID, departedUserID` | Whether a submission was removed from the specified Session. |
 | `GetCommonAvailability` | `sessionID, groupID, minimumDuration` | `CommonAvailabilityDTO` |
 | `ConfirmSession` | `sessionID, groupID, selected` | None. |
 | `DeleteSession` | `sessionID, groupID` | None. |
@@ -129,6 +131,10 @@ the entire result. Multiple Open Sessions in repository results produce an
 `(nil, nil)` when absent. Entirely past submissions are returned as present;
 individual queries and Session details leave display filtering to adapters.
 
+`GetOpenSessionRecoveryTargets` is a trusted internal query returning a snapshot
+of every Open Session and its submitter IDs, including Sessions without submissions.
+It does not enumerate members or establish their current membership.
+
 ### Title, Submission, and Time Zone Changes
 
 `UpdateTitle`, `SubmitAvailability`, `UpdateTimeZone`, and
@@ -141,6 +147,14 @@ valid. Time zone updates require an existing submission and retain its UTC
 instants. Withdrawal removes the entire submission and is a no-op when that
 submission is absent from an Open Session. Removing the last submission leaves
 the Session Open. All these mutations are rejected after confirmation.
+
+`SubmitAvailability` returns whether the successful update replaced a
+submission. Its result is meaningful only when no error is returned; callback
+retries recompute it from the state used by the successful update.
+
+`WithdrawAvailability` likewise reports whether the successful update removed
+a submission. Its outcome is meaningful only when no error is returned and is
+recomputed if the repository retries the update callback.
 
 A missing target Session returns `NotFound`. None of these methods follows a
 new Open Session if the requested Session was confirmed or deleted.
@@ -158,6 +172,13 @@ no-op. The method never repeats lookup to target a replacement Open Session.
 Other failures preserve their classifications and causes. This path is distinct
 from voluntary withdrawal and does not grant users access to another person's
 availability controls.
+
+`HandleMemberDepartureFromSession` supports recovery against the exact inspected
+Session ID. A missing or Confirmed target is a no-op, and a mismatched Group is
+`Forbidden`. It returns whether removal occurred; `HandleMemberDeparture`
+provides the same outcome after selecting the Group's Open Session. Results are
+meaningful only on success and reflect the successful update attempt. Adapters
+must still establish event freshness before either operation.
 
 ### Common Availability and Confirmation
 
@@ -211,6 +232,7 @@ UTC, with no platform formatting or display names.
 | `ConfirmedSessionSummaryDTO` | `SessionID`, `Title`, `ConfirmedTime`. |
 | `GroupSessionsDTO` | Optional `Open` summary and ordered `Confirmed` collection. Nil Open means absence. |
 | `CommonAvailabilityDTO` | `SubmissionCount`, `HasCommonAvailability` before duration filtering, and duration-filtered `Ranges`. |
+| `OpenSessionRecoveryTarget` | `GroupID`, `SessionID`, and `SubmitterIDs` for one Open Session. |
 
 `GetMyAvailability` returns an optional submission DTO rather than a submitted
 flag or an empty-submission placeholder. The core exposes no Group roster,
@@ -228,6 +250,7 @@ The implemented `SessionRepository` interface has these methods, each taking
 | `Get(id)` | Returns one isolated consistent snapshot; absence returns `NotFound`. |
 | `FindByGroup(groupID)` | Returns all existing Group Sessions as isolated snapshots, including past Confirmed Sessions. Empty results are valid; repository ordering is unspecified. |
 | `FindOpenByGroup(groupID)` | Returns the isolated Open Session snapshot, or `(nil, nil)` when absent. |
+| `FindOpenSessionRecoveryTargets()` | Returns a consistent snapshot of Open Session IDs, Group IDs, and submitter IDs, including Sessions without submissions. |
 | `Update(id, change)` | Loads current state, runs `change` on an isolated aggregate, and persists atomically. Missing IDs return `NotFound` without invoking the callback. Session ID and Group ID cannot change. |
 | `Delete(id)` | Permanently deletes the Session, submissions, and ranges atomically. A missing ID returns `NotFound`. |
 
@@ -253,11 +276,18 @@ application retry loop or optimistic version field.
 
 ## 7. SQLite Implementation
 
-`sqlite.Open(path)` applies the single initial migration and opens the repository;
-`Close()` releases it. `:memory:` uses a private database and one connection.
+`sqlite.Open(path)` opens a database owner and applies the versioned migrations;
+its `Close()` releases the connections. `:memory:` uses a private database and one connection.
 File databases use WAL, an immediate-transaction writer connection, and a
 read-only pool with deferred snapshot transactions. A busy timeout handles
 ordinary lock contention.
+
+The composition root constructs the Scheduling and Telegram repositories as
+peers with `sqlite.NewSessionRepository(database)` and
+`sqlite.NewChatRepository(database)`. They borrow the database's connections;
+callers must stop using both repositories before closing the database. Telegram
+identity and settings use a separate table and are not part of the Scheduling
+repository interface. The Telegram package owns its repository interface.
 
 The schema contains:
 
@@ -284,8 +314,9 @@ Invalid stored data fails restoration rather than bypassing domain invariants.
 
 Timestamps use native SQLite date-time columns in UTC. The repository restricts
 persisted UTC years to 0000 through 9999; this is a storage restriction, not a
-domain scheduling window. The application has not been deployed. Its consolidated
-initial schema supports fresh databases, with no legacy-schema conversion path.
+domain scheduling window. The initial Scheduling schema and subsequent versioned
+migrations support fresh databases and upgrades from previously applied versions.
+Unversioned legacy development schemas remain unsupported.
 
 ## 8. Errors and Observable Absence
 
