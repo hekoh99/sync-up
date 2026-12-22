@@ -16,6 +16,7 @@ type groupWork struct {
 type updateExecutor struct {
 	mutex       sync.Mutex
 	queues      map[string][]groupWork
+	reserved    map[string]bool
 	workCount   int
 	ready       []string
 	inFlight    map[int64]bool
@@ -40,6 +41,7 @@ func newUpdateExecutor(
 	workContext, cancelWork := context.WithCancel(context.Background())
 	executor := &updateExecutor{
 		queues:      make(map[string][]groupWork),
+		reserved:    make(map[string]bool),
 		inFlight:    make(map[int64]bool),
 		recent:      make(map[int64]bool),
 		capacity:    capacity,
@@ -77,6 +79,23 @@ func (executor *updateExecutor) submitWork(ctx context.Context, groupID string, 
 			executor.mutex.Unlock()
 			return ErrExecutorStopped
 		}
+
+		if retired, reserved := executor.reserved[groupID]; reserved {
+			if retired {
+				executor.mutex.Unlock()
+				return errGroupRetired
+			}
+
+			changed := executor.changed
+			executor.mutex.Unlock()
+
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-changed:
+			}
+			continue
+		}
 		if work.update != nil && (executor.inFlight[work.update.ID] || executor.recent[work.update.ID]) {
 			executor.mutex.Unlock()
 			return nil
@@ -105,6 +124,72 @@ func (executor *updateExecutor) submitWork(ctx context.Context, groupID string, 
 		case <-changed:
 		}
 	}
+}
+
+// reserveIdleGroup blocks new work and waits for already admitted work to
+// finish before the duplicate identity is checked and migrated.
+func (executor *updateExecutor) reserveIdleGroup(ctx context.Context, groupID string) error {
+	executor.mutex.Lock()
+	if err := ctx.Err(); err != nil {
+		executor.mutex.Unlock()
+		return err
+	}
+
+	if executor.stopping {
+		executor.mutex.Unlock()
+		return ErrExecutorStopped
+	}
+
+	if _, exists := executor.reserved[groupID]; exists {
+		executor.mutex.Unlock()
+		return ErrChatMappingConflict
+	}
+
+	executor.reserved[groupID] = false
+	executor.notifyLocked()
+	for {
+		if err := ctx.Err(); err != nil {
+			delete(executor.reserved, groupID)
+			executor.notifyLocked()
+			executor.mutex.Unlock()
+			return err
+		}
+
+		if executor.stopping {
+			delete(executor.reserved, groupID)
+			executor.notifyLocked()
+			executor.mutex.Unlock()
+			return ErrExecutorStopped
+		}
+
+		if _, exists := executor.queues[groupID]; !exists {
+			executor.mutex.Unlock()
+			return nil
+		}
+
+		changed := executor.changed
+		executor.mutex.Unlock()
+
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+
+		executor.mutex.Lock()
+	}
+}
+
+func (executor *updateExecutor) releaseGroup(groupID string, retired bool) {
+	executor.mutex.Lock()
+	defer executor.mutex.Unlock()
+
+	if retired {
+		executor.reserved[groupID] = true
+	} else {
+		delete(executor.reserved, groupID)
+	}
+
+	executor.notifyLocked()
 }
 
 func (executor *updateExecutor) runWorker() {

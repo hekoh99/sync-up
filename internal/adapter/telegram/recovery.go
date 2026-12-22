@@ -99,6 +99,11 @@ func (recovery *groupRecovery) start() {
 							recovery.recover(ctx, groupID)
 						}
 					})
+					if errors.Is(err, errGroupRetired) {
+						<-permits
+						continue
+					}
+
 					if err != nil {
 						return
 					}
@@ -144,7 +149,7 @@ func (recovery *groupRecovery) schedule(groupID string) {
 			cancel()
 			recovery.recover(ctx, groupID)
 		})
-		if err != nil && retryContext.Err() == nil {
+		if err != nil && !errors.Is(err, errGroupRetired) && retryContext.Err() == nil {
 			logFailure(recovery.logger, "telegram recovery admission failed", err, false, "group_id", groupID)
 		}
 	}()
@@ -243,16 +248,31 @@ func (runtime *Runtime) notifyDeparture(ctx context.Context, group ChatGroup) {
 	}
 }
 
-func (runtime *Runtime) sendWelcome(ctx context.Context, group ChatGroup) {
+func (runtime *Runtime) sendWelcome(ctx context.Context, group ChatGroup, administrator bool) {
 	if group.NotificationMode == NotificationOff {
 		return
 	}
 
-	text := message(group.Language, msgGroupWelcome)
-	silent := group.NotificationMode == NotificationSilent
-	if err := runtime.sendGroupMessage(ctx, group.CurrentChatID, text, silent); err != nil {
-		logFailure(runtime.logger, "telegram welcome delivery failed", err, true, "group_id", group.GroupID)
+	if !administrator {
+		view := runtime.adminSetupScreen(group)
+		runtime.sendRequested(ctx, group, group.CurrentChatID, view.text, view.keyboard)
+		return
 	}
+
+	if runtime.recovery.status(group.GroupID) != recoveryReady {
+		runtime.sendRequested(ctx, group, group.CurrentChatID, message(group.Language, msgGroupRecovering), nil)
+		return
+	}
+
+	view, err := runtime.mainMenu(ctx, group)
+	if err != nil {
+		response := runtime.errorResponse(group, "main_menu", operationError, err)
+		runtime.sendRequested(ctx, group, group.CurrentChatID, response, nil)
+		return
+	}
+
+	view.text = message(group.Language, msgWelcome) + view.text
+	runtime.sendRequested(ctx, group, group.CurrentChatID, view.text, view.keyboard)
 }
 
 func (runtime *Runtime) sendGroupMessage(

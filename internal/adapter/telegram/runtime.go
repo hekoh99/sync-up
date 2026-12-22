@@ -335,6 +335,10 @@ func (runtime *Runtime) admitMigration(
 	}
 
 	group, err := runtime.chats.MigrateChat(ctx, oldChatID, newChatID)
+	if errors.Is(err, ErrChatMappingConflict) {
+		group, err = runtime.migrateEmptyDuplicate(ctx, executor, oldChatID, newChatID)
+	}
+
 	if err != nil {
 		logFailure(runtime.logger, "telegram migration mapping failed", err, false,
 			"old_chat_id", oldChatID,
@@ -343,6 +347,64 @@ func (runtime *Runtime) admitMigration(
 	}
 
 	return executor.submit(ctx, group.GroupID, update)
+}
+
+func (runtime *Runtime) migrateEmptyDuplicate(
+	ctx context.Context,
+	executor *updateExecutor,
+	oldChatID, newChatID int64,
+) (ChatGroup, error) {
+	if runtime.inputs == nil {
+		return ChatGroup{}, ErrChatMappingConflict
+	}
+
+	duplicate, err := runtime.chats.FindByChatID(ctx, newChatID)
+	if err != nil {
+		return ChatGroup{}, err
+	}
+
+	if duplicate.GroupID != "telegram:"+strconv.FormatInt(newChatID, 10) ||
+		duplicate.CurrentChatID != newChatID {
+		return ChatGroup{}, ErrChatMappingConflict
+	}
+
+	original, err := runtime.chats.FindByChatID(ctx, oldChatID)
+	if err != nil {
+		return ChatGroup{}, err
+	}
+
+	if original.GroupID == duplicate.GroupID || original.CurrentChatID != oldChatID {
+		return ChatGroup{}, ErrChatMappingConflict
+	}
+
+	if err := executor.reserveIdleGroup(ctx, duplicate.GroupID); err != nil {
+		return ChatGroup{}, err
+	}
+
+	retired := false
+	defer func() {
+		executor.releaseGroup(duplicate.GroupID, retired)
+	}()
+
+	if !runtime.inputs.reserveEmptyGroup(duplicate.GroupID) {
+		return ChatGroup{}, ErrChatMappingConflict
+	}
+
+	defer func() {
+		runtime.inputs.releaseGroup(duplicate.GroupID, retired)
+	}()
+
+	group, err := runtime.chats.MigrateChatDiscardingEmptyDuplicate(ctx, oldChatID, newChatID)
+	if err != nil {
+		return ChatGroup{}, err
+	}
+
+	retired = true
+	if runtime.recovery != nil {
+		runtime.recovery.setStatus(duplicate.GroupID, recoveryBlocked)
+	}
+
+	return group, nil
 }
 
 func (runtime *Runtime) resolveChat(ctx context.Context, chatID int64) (ChatGroup, error) {

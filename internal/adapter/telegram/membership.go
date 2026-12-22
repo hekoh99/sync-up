@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"strconv"
 
 	"github.com/go-telegram/bot/models"
@@ -38,6 +39,11 @@ func (runtime *Runtime) handleBotMembership(
 		}
 		current, err := runtime.authorizer.getMember(ctx, group.CurrentChatID, runtime.authorizer.botID)
 		if err != nil {
+			if errors.Is(err, errBotRemoved) {
+				runtime.recovery.setStatus(groupID, recoveryBlocked)
+				return
+			}
+
 			runtime.recovery.schedule(groupID)
 			return
 		}
@@ -53,19 +59,26 @@ func (runtime *Runtime) handleBotMembership(
 		runtime.inputs.ClearGroup(groupID)
 		return
 	}
-	if !wasMember {
-		group, err := runtime.chats.FindByGroupID(ctx, groupID)
-		if err == nil {
-			runtime.sendWelcome(ctx, group)
-		}
-	}
 	if !isAdmin {
 		runtime.recovery.setStatus(groupID, recoveryBlocked)
+		if !wasMember {
+			group, err := runtime.chats.FindByGroupID(ctx, groupID)
+			if err == nil {
+				runtime.sendWelcome(ctx, group, false)
+			}
+		}
 		return
 	}
 	if !wasAdmin || (uncertain && possibleInterruption) ||
 		runtime.recovery.status(groupID) != recoveryReady {
 		runtime.recovery.recover(ctx, groupID)
+	}
+
+	if !wasMember || !wasAdmin {
+		group, err := runtime.chats.FindByGroupID(ctx, groupID)
+		if err == nil {
+			runtime.sendWelcome(ctx, group, true)
+		}
 	}
 }
 

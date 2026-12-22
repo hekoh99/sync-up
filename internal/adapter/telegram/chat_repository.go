@@ -59,6 +59,8 @@ type ChatRepository interface {
 	FindByChatID(ctx context.Context, chatID int64) (ChatGroup, error)
 	FindByGroupID(ctx context.Context, groupID string) (ChatGroup, error)
 	MigrateChat(ctx context.Context, oldChatID, newChatID int64) (ChatGroup, error)
+	// The caller must reserve the duplicate against work and input while this runs.
+	MigrateChatDiscardingEmptyDuplicate(ctx context.Context, oldChatID, newChatID int64) (ChatGroup, error)
 	SetLanguage(ctx context.Context, groupID string, language Language) error
 	SetNotificationMode(ctx context.Context, groupID string, mode NotificationMode) error
 }

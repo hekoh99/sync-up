@@ -3,6 +3,7 @@ package telegram
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-telegram/bot/models"
@@ -45,8 +46,20 @@ func renderAvailability(group ChatGroup, flowID string, snapshot availabilitySna
 			button(message(group.Language, msgAvailabilityBack), callback("summary", "")),
 		})
 	case "calendar":
-		view.text = message(group.Language, msgAvailabilityCalendar) + "\n" + snapshot.month.Format("2006-01")
-		view.text += "\n" + message(group.Language, msgAvailabilityWeekdays)
+		view.text = message(group.Language, msgAvailabilityCalendar) + "\n\n" +
+			message(group.Language, msgAvailabilityResumeHint)
+
+		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
+			button("‹", callback("month", "-1")),
+			button(snapshot.month.Format("2006.01"), callback("noop", "")),
+			button("›", callback("month", "1")),
+		})
+
+		var weekdays []models.InlineKeyboardButton
+		for _, day := range strings.Fields(message(group.Language, msgAvailabilityWeekdays)) {
+			weekdays = append(weekdays, button(day, callback("noop", "")))
+		}
+		view.keyboard = append(view.keyboard, weekdays)
 
 		lastDay := time.Date(snapshot.month.Year(), snapshot.month.Month()+1, 0, 0, 0, 0, 0, time.UTC)
 		count := lastDay.Day()
@@ -68,16 +81,11 @@ func renderAvailability(group ChatGroup, flowID string, snapshot availabilitySna
 		}
 
 		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
-			button("‹", callback("month", "-1")),
-			button("›", callback("month", "1")),
-		})
-
-		view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
 			button(message(group.Language, msgAvailabilityTypeDate), callback("dateinput", "")),
 			button(message(group.Language, msgAvailabilityBack), callback("summary", "")),
 		})
 	case "slots":
-		date := fmt.Sprintf("%04d-%02d-%02d", snapshot.date.Year, snapshot.date.Month, snapshot.date.Day)
+		date := fmt.Sprintf("%04d.%02d.%02d", snapshot.date.Year, snapshot.date.Month, snapshot.date.Day)
 		view.text = message(group.Language, msgAvailabilitySlots, date)
 
 		if len(snapshot.visibleSlots) == 0 {
@@ -98,8 +106,7 @@ func renderAvailability(group ChatGroup, flowID string, snapshot availabilitySna
 			}
 
 			slot := snapshot.slots[index]
-			label := fmt.Sprintf("%s %s – %s", marker,
-				slot.LocalStart.Format("15:04 -0700"), slot.LocalEnd.Format("15:04 -0700"))
+			label := marker + " " + formatSlot(slot)
 			view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
 				button(label, callback("slot", strconv.Itoa(index))),
 			})
@@ -159,7 +166,9 @@ func renderAvailability(group ChatGroup, flowID string, snapshot availabilitySna
 		}
 	}
 
-	view.text += "\n\n" + message(group.Language, msgAvailabilityResumeHint)
+	if snapshot.view != "calendar" {
+		view.text += "\n\n" + message(group.Language, msgAvailabilityResumeHint)
+	}
 	view.keyboard = append(view.keyboard, []models.InlineKeyboardButton{
 		button(message(group.Language, msgCancelFlow), callback("cancel", "")),
 	})

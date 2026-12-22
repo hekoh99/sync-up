@@ -224,7 +224,7 @@ Multiple users in the same group can independently maintain input flows. Interru
 - Resolve the current Chat ID from the immutable GroupID.
 - Support updating the current Chat ID upon receiving a Group Migration event.
 - Handle repeated Migration events idempotently.
-- Reject conflicting mappings without automatically merging unrelated records.
+- Reject conflicting mappings without merging group data. If the new Chat ID was registered before the migration event, pause new work and drain already admitted duplicate-group work. An empty duplicate may then be removed only when its settings are defaults, it has no Sessions, and it has no queued or running work or active input. Reserve the duplicate against new work and input while atomically removing it and updating the original mapping.
 - Persist group-level language and notification settings.
 - Reuse the existing SQLite connection and migration infrastructure.
 - Add migrations without modifying checksummed applied migrations. The independently owned SQLite database supplies both repositories, including one shared connection for `:memory:` databases. Close it only after all users stop.
@@ -338,6 +338,7 @@ Only current chat members can access Scheduling functionality belonging to their
 - Restrict Scheduling functionality until recovery for the corresponding group is complete.
 - Establish readiness before admitting scheduling work, including groups with no Open Session and newly observed groups; do not let later requests overtake pending recovery. Treat absent or unresolved Chat ID mappings and unverified Bot privileges as not ready.
 - Retry recovery following transient Telegram API failures.
+- Mark the group Blocked and stop automatic retries when the Bot's own membership lookup confirms it was kicked, or when current membership confirms administrator access is absent. Match only known Bot-removal responses; other Forbidden errors remain unverified and retryable. Resume recovery on Bot re-addition, privilege restoration, or an authorized request, without deleting Sessions or group settings.
 - Schedule retries without blocking the only per-group executor while waiting; retain the readiness gate until successful reconciliation. Report persistent failures for diagnosis.
 - Do not remove submissions based on unverified membership information.
 - Perform the same recovery procedure when administrator privileges are restored or the Bot is re-added.

@@ -89,6 +89,23 @@ func (repository *ChatRepository) MigrateChat(
 	ctx context.Context,
 	oldChatID, newChatID int64,
 ) (telegram.ChatGroup, error) {
+	return repository.migrateChat(ctx, oldChatID, newChatID, false)
+}
+
+// MigrateChatDiscardingEmptyDuplicate removes only an untouched duplicate
+// before updating the original group in the same transaction.
+func (repository *ChatRepository) MigrateChatDiscardingEmptyDuplicate(
+	ctx context.Context,
+	oldChatID, newChatID int64,
+) (telegram.ChatGroup, error) {
+	return repository.migrateChat(ctx, oldChatID, newChatID, true)
+}
+
+func (repository *ChatRepository) migrateChat(
+	ctx context.Context,
+	oldChatID, newChatID int64,
+	discardEmptyDuplicate bool,
+) (telegram.ChatGroup, error) {
 	if oldChatID >= 0 || newChatID >= 0 || oldChatID == newChatID {
 		return telegram.ChatGroup{}, telegram.ErrInvalidChatSettings
 	}
@@ -109,7 +126,31 @@ func (repository *ChatRepository) MigrateChat(
 			if target.GroupID == group.GroupID && group.CurrentChatID == newChatID {
 				return nil
 			}
-			return telegram.ErrChatMappingConflict
+
+			if !discardEmptyDuplicate || group.CurrentChatID != oldChatID ||
+				target.GroupID != "telegram:"+strconv.FormatInt(newChatID, 10) {
+				return telegram.ErrChatMappingConflict
+			}
+
+			result, err := transaction.ExecContext(ctx, `
+				DELETE FROM telegram_groups
+				WHERE group_id = ? AND initial_chat_id = ? AND current_chat_id = ?
+				  AND language = ? AND notification_mode = ?
+				  AND NOT EXISTS (SELECT 1 FROM sessions WHERE group_id = ?)`,
+				target.GroupID, newChatID, newChatID,
+				telegram.LanguageEnglish, telegram.NotificationDefault, target.GroupID)
+			if err != nil {
+				return fmt.Errorf("remove empty duplicate telegram group: %w", err)
+			}
+
+			count, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("read duplicate telegram group removal result: %w", err)
+			}
+
+			if count != 1 {
+				return telegram.ErrChatMappingConflict
+			}
 		}
 		if group.CurrentChatID != oldChatID {
 			return telegram.ErrChatMappingConflict

@@ -68,6 +68,12 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 	adminRequired := command == "language" || command == "notifications"
 	group, member, err := runtime.requestAccess(ctx, groupID, update, adminRequired)
 	if err != nil {
+		if command == "start" && errors.Is(err, ErrBotAdminRequired) {
+			view := runtime.adminSetupScreen(group)
+			runtime.sendRequested(ctx, group, update.Message.Chat.ID, view.text, view.keyboard)
+			return
+		}
+
 		response := runtime.errorResponse(group, "authorization", accessError, err)
 		runtime.sendRequested(ctx, group, update.Message.Chat.ID, response, nil)
 		return
@@ -128,6 +134,25 @@ func (runtime *Runtime) handleCommand(ctx context.Context, groupID string, updat
 	}
 
 	runtime.sendRequested(ctx, group, member.ChatID, view.text, view.keyboard)
+}
+
+func (runtime *Runtime) adminSetupScreen(group ChatGroup) screen {
+	view := screen{
+		text: message(group.Language, msgGroupWelcome),
+	}
+
+	if len(runtime.usernames) > 0 && runtime.usernames[0] != "" {
+		view.keyboard = [][]models.InlineKeyboardButton{
+			{
+				{
+					Text: message(group.Language, msgAdminSetup),
+					URL:  "https://t.me/" + runtime.usernames[0] + "?startgroup&admin=manage_chat+restrict_members",
+				},
+			},
+		}
+	}
+
+	return view
 }
 
 func (runtime *Runtime) handleCallback(ctx context.Context, groupID string, update *models.Update) {

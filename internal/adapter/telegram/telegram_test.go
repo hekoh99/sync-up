@@ -765,10 +765,13 @@ func TestInputStateManagerOwnsAvailabilityEditor(t *testing.T) {
 }
 
 type testRuntimeChats struct {
-	mutex         sync.Mutex
-	groups        map[int64]ChatGroup
-	settingsError error
-	settingWrites int
+	mutex               sync.Mutex
+	groups              map[int64]ChatGroup
+	settingsError       error
+	settingWrites       int
+	allowEmptyMigration bool
+	migrationStarted    chan struct{}
+	migrationContinue   chan struct{}
 }
 
 func (repository *testRuntimeChats) RegisterChat(ctx context.Context, chatID int64) (ChatGroup, error) {
@@ -820,6 +823,39 @@ func (repository *testRuntimeChats) MigrateChat(ctx context.Context, oldChatID, 
 	if group.CurrentChatID != oldChatID && group.CurrentChatID != newChatID {
 		return ChatGroup{}, ErrChatMappingConflict
 	}
+	group.CurrentChatID = newChatID
+	repository.groups[oldChatID] = group
+	repository.groups[newChatID] = group
+	return group, nil
+}
+
+func (repository *testRuntimeChats) MigrateChatDiscardingEmptyDuplicate(
+	ctx context.Context,
+	oldChatID, newChatID int64,
+) (ChatGroup, error) {
+	if repository.migrationStarted != nil {
+		close(repository.migrationStarted)
+		select {
+		case <-repository.migrationContinue:
+		case <-ctx.Done():
+			return ChatGroup{}, ctx.Err()
+		}
+	}
+
+	repository.mutex.Lock()
+	defer repository.mutex.Unlock()
+
+	if !repository.allowEmptyMigration {
+		return ChatGroup{}, ErrChatMappingConflict
+	}
+
+	group, oldExists := repository.groups[oldChatID]
+	duplicate, newExists := repository.groups[newChatID]
+	if !oldExists || !newExists || group.CurrentChatID != oldChatID ||
+		duplicate.CurrentChatID != newChatID {
+		return ChatGroup{}, ErrChatMappingConflict
+	}
+
 	group.CurrentChatID = newChatID
 	repository.groups[oldChatID] = group
 	repository.groups[newChatID] = group
@@ -1181,6 +1217,415 @@ func TestPollingStopsAtConflictingMigration(t *testing.T) {
 	}
 	if len(processed) != 0 || len(requests) != 0 {
 		t.Fatal("polling or processing advanced past the failed migration")
+	}
+}
+
+func TestEmptyDuplicateMigrationReservesWorkAndInput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	oldGroup := ChatGroup{
+		GroupID:       "telegram:-11",
+		CurrentChatID: -11,
+	}
+	duplicate := ChatGroup{
+		GroupID:       "telegram:-100111",
+		CurrentChatID: -100111,
+	}
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-11:     oldGroup,
+			-100111: duplicate,
+		},
+		allowEmptyMigration: true,
+		migrationStarted:    make(chan struct{}),
+		migrationContinue:   make(chan struct{}),
+	}
+	runtime := &Runtime{
+		chats:  chats,
+		inputs: NewInputStateManager(),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	processed := make(chan string, 1)
+	executor := newUpdateExecutor(1, 4, 4, func(_ context.Context, groupID string, _ *models.Update) {
+		processed <- groupID
+	})
+
+	migration := &models.Update{
+		ID: 1,
+		Message: &models.Message{
+			Chat: models.Chat{
+				ID:   -11,
+				Type: models.ChatTypeGroup,
+			},
+			MigrateToChatID: -100111,
+		},
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- runtime.admitMigration(ctx, executor, migration)
+	}()
+
+	select {
+	case <-chats.migrationStarted:
+	case <-ctx.Done():
+		t.Fatal("migration did not reserve the duplicate")
+	}
+
+	key := InputKey{
+		GroupID: duplicate.GroupID,
+		UserID:  "user",
+	}
+	input := InputState{
+		Operation: "edit",
+	}
+
+	if _, err := runtime.inputs.Start(key, input); !errors.Is(err, errGroupRetired) {
+		t.Fatalf("input started during migration: %v", err)
+	}
+
+	workResult := make(chan error, 1)
+	go func() {
+		workResult <- executor.submitInternal(ctx, duplicate.GroupID, func(context.Context) {})
+	}()
+
+	select {
+	case err := <-workResult:
+		t.Fatalf("duplicate accepted work during migration: %v", err)
+	default:
+	}
+
+	close(chats.migrationContinue)
+	if err := <-result; err != nil {
+		t.Fatalf("migration admission = %v", err)
+	}
+
+	if err := <-workResult; !errors.Is(err, errGroupRetired) {
+		t.Fatalf("stale duplicate work was accepted: %v", err)
+	}
+
+	if groupID := <-processed; groupID != oldGroup.GroupID {
+		t.Fatalf("migration was routed to %q", groupID)
+	}
+
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEmptyDuplicateMigrationRejectsActiveInput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	duplicateID := "telegram:-100111"
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-11: {
+				GroupID:       "telegram:-11",
+				CurrentChatID: -11,
+			},
+			-100111: {
+				GroupID:       duplicateID,
+				CurrentChatID: -100111,
+			},
+		},
+		allowEmptyMigration: true,
+	}
+	runtime := &Runtime{
+		chats:  chats,
+		inputs: NewInputStateManager(),
+	}
+	executor := newUpdateExecutor(1, 4, 4, func(context.Context, string, *models.Update) {})
+	key := InputKey{
+		GroupID: duplicateID,
+		UserID:  "user",
+	}
+	input := InputState{
+		Operation: "edit",
+	}
+
+	if _, err := runtime.inputs.Start(key, input); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := runtime.migrateEmptyDuplicate(ctx, executor, -11, -100111)
+	if !errors.Is(err, ErrChatMappingConflict) {
+		t.Fatalf("migration with active input = %v", err)
+	}
+
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigrationWaitsForEarlierDuplicateUpdates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	duplicateID := "telegram:-100111"
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-11: {
+				GroupID:       "telegram:-11",
+				CurrentChatID: -11,
+			},
+			-100111: {
+				GroupID:       duplicateID,
+				CurrentChatID: -100111,
+			},
+		},
+		allowEmptyMigration: true,
+	}
+	runtime := &Runtime{
+		chats:  chats,
+		inputs: NewInputStateManager(),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	processed := make(chan string, 2)
+	executor := newUpdateExecutor(1, 4, 4, func(_ context.Context, groupID string, update *models.Update) {
+		if update.ID == 1 {
+			close(started)
+			<-release
+		}
+
+		processed <- groupID
+	})
+
+	first := &models.Update{
+		ID: 1,
+		MyChatMember: &models.ChatMemberUpdated{
+			Chat: models.Chat{
+				ID:   -100111,
+				Type: models.ChatTypeSupergroup,
+			},
+		},
+	}
+
+	if err := runtime.admit(ctx, executor, first); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	migration := &models.Update{
+		ID: 2,
+		Message: &models.Message{
+			Chat: models.Chat{
+				ID:   -11,
+				Type: models.ChatTypeGroup,
+			},
+			MigrateToChatID: -100111,
+		},
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- runtime.admit(ctx, executor, migration)
+	}()
+
+	for {
+		executor.mutex.Lock()
+		_, reserved := executor.reserved[duplicateID]
+		changed := executor.changed
+		executor.mutex.Unlock()
+
+		if reserved {
+			break
+		}
+
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			t.Fatal("migration did not wait for earlier work")
+		}
+	}
+
+	select {
+	case err := <-result:
+		t.Fatalf("migration completed before earlier work: %v", err)
+	default:
+	}
+
+	close(release)
+	if err := <-result; err != nil {
+		t.Fatalf("migration after earlier work = %v", err)
+	}
+
+	if groupID := <-processed; groupID != duplicateID {
+		t.Fatalf("earlier update used group %q", groupID)
+	}
+
+	if groupID := <-processed; groupID != "telegram:-11" {
+		t.Fatalf("migration used group %q", groupID)
+	}
+
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCancelledMigrationReleasesWaitingGroup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	executor := newUpdateExecutor(1, 3, 3, func(context.Context, string, *models.Update) {})
+
+	if err := executor.submitInternal(ctx, "duplicate", func(context.Context) {
+		close(started)
+		<-release
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	result := make(chan error, 1)
+	go func() {
+		result <- executor.reserveIdleGroup(ctx, "duplicate")
+	}()
+
+	for {
+		executor.mutex.Lock()
+		_, reserved := executor.reserved["duplicate"]
+		changed := executor.changed
+		executor.mutex.Unlock()
+
+		if reserved {
+			break
+		}
+
+		<-changed
+	}
+
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled reservation = %v", err)
+	}
+
+	if err := executor.submitInternal(context.Background(), "duplicate", func(context.Context) {}); err != nil {
+		t.Fatalf("cancelled reservation blocked new work: %v", err)
+	}
+
+	close(release)
+	if err := executor.shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigrationChecksInputCreatedByEarlierWork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	duplicateID := "telegram:-100111"
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-11: {
+				GroupID:       "telegram:-11",
+				CurrentChatID: -11,
+			},
+			-100111: {
+				GroupID:       duplicateID,
+				CurrentChatID: -100111,
+			},
+		},
+		allowEmptyMigration: true,
+	}
+	runtime := &Runtime{
+		chats:  chats,
+		inputs: NewInputStateManager(),
+	}
+	executor := newUpdateExecutor(1, 4, 4, func(context.Context, string, *models.Update) {})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	inputResult := make(chan error, 1)
+
+	if err := executor.submitInternal(ctx, duplicateID, func(context.Context) {
+		close(started)
+		<-release
+
+		key := InputKey{
+			GroupID: duplicateID,
+			UserID:  "user",
+		}
+		input := InputState{
+			Operation: "edit",
+		}
+
+		_, err := runtime.inputs.Start(key, input)
+		inputResult <- err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := runtime.migrateEmptyDuplicate(ctx, executor, -11, -100111)
+		result <- err
+	}()
+
+	close(release)
+	if err := <-inputResult; err != nil {
+		t.Fatalf("earlier work could not create its input: %v", err)
+	}
+
+	if err := <-result; !errors.Is(err, ErrChatMappingConflict) {
+		t.Fatalf("migration discarded newly created input: %v", err)
+	}
+
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailedDuplicateMigrationReleasesReservations(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	duplicateID := "telegram:-100111"
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-11: {
+				GroupID:       "telegram:-11",
+				CurrentChatID: -11,
+			},
+			-100111: {
+				GroupID:       duplicateID,
+				CurrentChatID: -100111,
+			},
+		},
+	}
+	runtime := &Runtime{
+		chats:  chats,
+		inputs: NewInputStateManager(),
+	}
+	executor := newUpdateExecutor(1, 4, 4, func(context.Context, string, *models.Update) {})
+
+	_, err := runtime.migrateEmptyDuplicate(ctx, executor, -11, -100111)
+	if !errors.Is(err, ErrChatMappingConflict) {
+		t.Fatalf("expected conflict, got %v", err)
+	}
+
+	key := InputKey{
+		GroupID: duplicateID,
+		UserID:  "user",
+	}
+	input := InputState{
+		Operation: "edit",
+	}
+
+	if _, err := runtime.inputs.Start(key, input); err != nil {
+		t.Fatalf("failed migration kept input reserved: %v", err)
+	}
+
+	if err := executor.submitInternal(ctx, duplicateID, func(context.Context) {}); err != nil {
+		t.Fatalf("failed migration kept work reserved: %v", err)
+	}
+
+	if err := executor.shutdown(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1621,6 +2066,40 @@ func TestAuthorizationUsesTelegramMemberAPI(t *testing.T) {
 	}
 }
 
+func TestBotRemovalClassificationUsesTelegramMemberAPI(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(writer,
+			`{"ok":false,"error_code":403,"description":"Forbidden: bot was kicked from the supergroup chat"}`)
+	}))
+	defer server.Close()
+
+	client, err := bot.New(
+		"1:test",
+		bot.WithSkipGetMe(),
+		bot.WithServerURL(server.URL),
+		bot.WithHTTPClient(time.Second, server.Client()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authorization := &authorizer{
+		members: client,
+		botID:   client.ID(),
+	}
+
+	_, err = authorization.getMember(context.Background(), -10, client.ID())
+	if !errors.Is(err, errBotRemoved) || !errors.Is(err, ErrBotAdminRequired) {
+		t.Fatalf("bot removal lookup = %v", err)
+	}
+
+	_, err = authorization.getMember(context.Background(), -10, 20)
+	if errors.Is(err, errBotRemoved) || !errors.Is(err, ErrAuthorizationUnavailable) {
+		t.Fatalf("submitter lookup misclassified bot removal: %v", err)
+	}
+}
+
 func TestRuntimeAcknowledgesUnauthorizedGroupCallback(t *testing.T) {
 	messages := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -1917,8 +2396,12 @@ func TestRecoveryAndMembershipDepartures(t *testing.T) {
 		t.Fatal("restored bot privileges did not trigger recovery")
 	}
 
+	if len(messenger.messages) != 3 || messenger.messages[2].ReplyMarkup == nil {
+		t.Fatal("restored administrator access did not show the menu")
+	}
+
 	runtime.notifyDeparture(ctx, ChatGroup{GroupID: groupID, NotificationMode: NotificationOff})
-	if len(messenger.messages) != 2 {
+	if len(messenger.messages) != 3 {
 		t.Fatal("disabled notifications produced a message")
 	}
 }
@@ -2136,6 +2619,185 @@ func TestBotMembershipFreshnessAndRetryCancellation(t *testing.T) {
 	runtime.recovery.recover(ctx, groupID)
 	if runtime.recovery.status(groupID) != recoveryWaiting {
 		t.Fatal("forbidden bot lookup should remain unverified and retry")
+	}
+
+	lookup.errors[1] = fmt.Errorf("%w, Forbidden: bot was kicked from the group chat", bot.ErrorForbidden)
+	removal.MyChatMember.Date = int(now.Unix())
+	runtime.handleBotMembership(ctx, groupID, removal, 10)
+	if runtime.recovery.status(groupID) != recoveryBlocked || len(runtime.recovery.retries) != 0 {
+		t.Fatal("confirmed removal during stale-event verification did not cancel retry")
+	}
+}
+
+func TestRecoveryBlocksConfirmedBotRemovalAndResumes(t *testing.T) {
+	ctx := context.Background()
+	groupID := "telegram:-10"
+	start := time.Now().Add(time.Hour)
+	timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	session, err := scheduling.NewSession("session", groupID, "Meeting", "telegram:20")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := session.SubmitAvailability("telegram:20", "UTC", availability); err != nil {
+		t.Fatal(err)
+	}
+
+	repository := &recoveryTestRepository{
+		session: session,
+	}
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "new" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	group := ChatGroup{
+		GroupID:          groupID,
+		CurrentChatID:    -10,
+		Language:         LanguageKorean,
+		NotificationMode: NotificationOff,
+	}
+	chats := &testRuntimeChats{
+		groups: map[int64]ChatGroup{
+			-10: group,
+		},
+	}
+	lookup := &testMemberLookup{
+		members: map[int64]*models.ChatMember{
+			1:  testMember(models.ChatMemberTypeAdministrator, false),
+			20: testMember(models.ChatMemberTypeMember, false),
+		},
+		errors: map[int64]error{
+			1: fmt.Errorf("%w, Forbidden: bot was kicked from the supergroup chat", bot.ErrorForbidden),
+		},
+	}
+	var logs bytes.Buffer
+	runtime := &Runtime{
+		chats: chats,
+		authorizer: &authorizer{
+			chats:   chats,
+			members: lookup,
+			botID:   1,
+		},
+		inputs:     NewInputStateManager(),
+		scheduling: service,
+		logger:     slog.New(slog.NewTextHandler(&logs, nil)),
+		startedAt:  time.Now(),
+	}
+	runtime.recovery = newGroupRecovery(runtime, nil, ctx)
+	defer func() {
+		runtime.recovery.cancel()
+		runtime.recovery.workers.Wait()
+	}()
+
+	runtime.recovery.recover(ctx, groupID)
+	if runtime.recovery.status(groupID) != recoveryBlocked || len(runtime.recovery.retries) != 0 {
+		t.Fatal("confirmed removal did not block recovery without retry")
+	}
+
+	if strings.Contains(logs.String(), "bot was kicked") {
+		t.Fatal("recovery logged raw Telegram response text")
+	}
+
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); !exists || repository.updates != 0 {
+		t.Fatal("bot removal changed a Session submission")
+	}
+
+	storedGroup, err := chats.FindByGroupID(ctx, groupID)
+	if err != nil || storedGroup != group {
+		t.Fatalf("group settings changed: %+v, %v", storedGroup, err)
+	}
+
+	delete(lookup.errors, 1)
+	added := &models.Update{
+		ID: 1,
+		MyChatMember: &models.ChatMemberUpdated{
+			Date:          int(runtime.startedAt.Unix()) + 1,
+			OldChatMember: *testMember(models.ChatMemberTypeLeft, false),
+			NewChatMember: *testMember(models.ChatMemberTypeAdministrator, false),
+		},
+	}
+
+	runtime.handleBotMembership(ctx, groupID, added, 0)
+	if runtime.recovery.status(groupID) != recoveryReady || len(runtime.recovery.retries) != 0 {
+		t.Fatal("bot re-addition did not resume and complete reconciliation")
+	}
+
+	if _, exists := session.FindSubmissionByUserID("telegram:20"); !exists {
+		t.Fatal("recovery after re-addition removed a current member's submission")
+	}
+}
+
+func TestRecoveryRetriesUnverifiedForbiddenLookups(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		userID   int64
+		response error
+	}{
+		{
+			name:     "generic bot forbidden",
+			userID:   1,
+			response: bot.ErrorForbidden,
+		},
+		{
+			name:     "other bot forbidden",
+			userID:   1,
+			response: fmt.Errorf("%w, Forbidden: insufficient rights", bot.ErrorForbidden),
+		},
+		{
+			name:     "submitter forbidden",
+			userID:   20,
+			response: fmt.Errorf("%w, Forbidden: bot was kicked from the supergroup chat", bot.ErrorForbidden),
+		},
+		{
+			name:     "transient failure",
+			userID:   1,
+			response: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			runtime, repository, _, key, _ := availabilityTestRuntime(t)
+			lookup := runtime.authorizer.members.(*testMemberLookup)
+			lookup.errors = map[int64]error{
+				testCase.userID: testCase.response,
+			}
+
+			start := time.Now().Add(time.Hour)
+			timeRange, err := scheduling.NewTimeRange(start, start.Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			availability, err := scheduling.NewAvailability([]scheduling.TimeRange{timeRange})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := repository.session.SubmitAvailability(key.UserID, "UTC", availability); err != nil {
+				t.Fatal(err)
+			}
+
+			runtime.recovery.recover(context.Background(), key.GroupID)
+			if runtime.recovery.status(key.GroupID) != recoveryWaiting {
+				t.Fatal("unverified lookup failure did not schedule a retry")
+			}
+
+			if _, exists := repository.session.FindSubmissionByUserID(key.UserID); !exists {
+				t.Fatal("unverified lookup failure removed a submission")
+			}
+
+			runtime.recovery.cancel()
+			runtime.recovery.workers.Wait()
+		})
 	}
 }
 
@@ -2508,7 +3170,7 @@ func TestSessionScreensNavigationAndAuthorization(t *testing.T) {
 	}
 	detail := messenger.edits[2].Text
 	if !strings.Contains(detail, "Ongoing") || !strings.Contains(detail, "Asia/Seoul") ||
-		!strings.Contains(detail, "2030-01-10") {
+		!strings.Contains(detail, "2030.01.10") {
 		t.Fatalf("confirmed detail = %q", detail)
 	}
 	callback.ID++
@@ -2667,7 +3329,7 @@ func TestConfirmedDetailUsesTruthfulTimezoneFallback(t *testing.T) {
 	}
 	view := renderSessionDetail(ChatGroup{}, details, 0, 0)
 
-	if !strings.Contains(view.text, "UTC: 2030-01-10 12:00 +00:00") || strings.Contains(view.text, "Invalid/Zone:") {
+	if !strings.Contains(view.text, "UTC: 2030.01.10 12:00") || strings.Contains(view.text, "Invalid/Zone:") {
 		t.Fatalf("time zone fallback = %q", view.text)
 	}
 	if strings.Contains(view.text, "telegram:20") {
@@ -4214,7 +4876,7 @@ func TestAvailabilityNewSubmissionFlow(t *testing.T) {
 		t.Fatal("date input prompt did not open")
 	}
 	date := time.Now().UTC().AddDate(0, 0, 1)
-	reply.Message.Text = date.Format("2006-01-02")
+	reply.Message.Text = date.Format("2006.01.02")
 	reply.Message.ReplyToMessage.ID = int(state.PromptMessageID)
 	runtime.handleUpdate(ctx, key.GroupID, reply)
 
@@ -4278,6 +4940,23 @@ func TestAvailabilityNewSubmissionFlow(t *testing.T) {
 	}
 	if _, err := runtime.inputs.Get(key); !errors.Is(err, ErrInputNotFound) {
 		t.Fatal("submitted editor remained active")
+	}
+
+	markup := messenger.messages[messageCount].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	withdraw := markup.InlineKeyboard[0][1].CallbackData
+	if withdraw != "withdraw:session" {
+		t.Fatalf("saved result withdrawal action = %q", withdraw)
+	}
+
+	callback.CallbackQuery.Data = withdraw
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+	state, err = runtime.inputs.Get(key)
+	if err != nil || state.Operation != flowWithdraw || state.Step != stepWithdraw {
+		t.Fatalf("withdrawal after submission = %+v, %v", state, err)
+	}
+
+	if strings.Contains(messenger.messages[len(messenger.messages)-1].Text, message(LanguageEnglish, msgReplacePrompt)) {
+		t.Fatal("withdrawal after submission requested input replacement")
 	}
 }
 
@@ -4598,8 +5277,84 @@ func TestAvailabilitySlotScreenDistinguishesRepeatedTimes(t *testing.T) {
 	}
 
 	joined := strings.Join(labels, "\n")
-	if !strings.Contains(joined, "01:00 -0400") || !strings.Contains(joined, "01:00 -0500") {
+	if !strings.Contains(joined, "01:00 -04:00") || !strings.Contains(joined, "01:00 -05:00") {
 		t.Fatalf("repeated slots are not distinguishable: %s", joined)
+	}
+}
+
+func TestAvailabilitySelectedSlotMatchesSubmittedLocalTime(t *testing.T) {
+	runtime, _, messenger, key, callback := availabilityTestRuntime(t)
+	ctx := context.Background()
+	runtime.handleUpdate(ctx, key.GroupID, callback)
+
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	day := time.Now().UTC().AddDate(0, 0, 2)
+	date := LocalDate{
+		Year:  day.Year(),
+		Month: day.Month(),
+		Day:   day.Day(),
+	}
+	slots, err := GenerateTimeSlots(date, "America/Toronto", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slotIndex := -1
+	for index, slot := range slots {
+		if slot.LocalStart.Hour() == 9 && slot.LocalStart.Minute() == 0 {
+			slotIndex = index
+			break
+		}
+	}
+
+	if slotIndex < 0 {
+		t.Fatal("09:00 slot missing")
+	}
+
+	if label := formatSlot(slots[slotIndex]); label != "09:00 ~ 09:30" {
+		t.Fatalf("local slot label = %q", label)
+	}
+
+	err = runtime.inputs.UpdateData(key, state.FlowID, func(data InputFlowData) (InputFlowData, error) {
+		flow := data.(*availabilityFlow)
+		flow.editor.setValidatedTimeZone("America/Toronto")
+		flow.date = date
+		flow.slots = slots
+		flow.view = "slots"
+		return flow, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state.Step = availabilityScreen
+	if _, err := runtime.inputs.Update(key, state.FlowID, state); err != nil {
+		t.Fatal(err)
+	}
+
+	availabilityTestAction(t, runtime, key, callback, "page", strconv.Itoa(slotIndex/availabilityPageSize))
+	availabilityTestAction(t, runtime, key, callback, "slot", strconv.Itoa(slotIndex))
+	availabilityTestAction(t, runtime, key, callback, "summary", "")
+	availabilityTestAction(t, runtime, key, callback, "save", "")
+
+	stored, err := runtime.scheduling.GetMyAvailability(ctx, "session", key.GroupID, key.UserID)
+	if err != nil || stored == nil || stored.TimeZone != "America/Toronto" || len(stored.Ranges) != 1 {
+		t.Fatalf("submitted availability = %+v, %v", stored, err)
+	}
+
+	if !stored.Ranges[0].Start.Equal(slots[slotIndex].StartUTC) ||
+		!stored.Ranges[0].End.Equal(slots[slotIndex].EndUTC) {
+		t.Fatalf("selected slot and submitted range differ: %+v, %+v", slots[slotIndex], stored.Ranges[0])
+	}
+
+	result := messenger.messages[len(messenger.messages)-1].Text
+	if !strings.Contains(result, "09:00") || !strings.Contains(result, "09:30") ||
+		strings.Contains(result, "-05:00") {
+		t.Fatalf("submitted local time = %q", result)
 	}
 }
 
@@ -4703,11 +5458,16 @@ func TestAvailabilityInitialSubmissionNotificationModes(t *testing.T) {
 				t.Fatal("submission was not saved")
 			}
 
+			if len(messenger.edits) != editsBefore+1 ||
+				!strings.Contains(messenger.edits[editsBefore].Text, "Availability submitted") {
+				t.Fatal("successful submission left the editor screen active")
+			}
+
 			if testCase.wantMessage {
 				if len(messenger.messages) != messagesBefore+1 || !messenger.messages[messagesBefore].DisableNotification {
 					t.Fatal("initial result was not sent as one silent announcement")
 				}
-			} else if len(messenger.messages) != messagesBefore || len(messenger.edits) != editsBefore+1 {
+			} else if len(messenger.messages) != messagesBefore {
 				t.Fatal("notification off did not update the requested screen without an announcement")
 			}
 		})
@@ -4738,7 +5498,7 @@ func TestAvailabilityHiddenRangesKeepTheirRemovalIdentity(t *testing.T) {
 
 	runtime.handleUpdate(context.Background(), key.GroupID, callback)
 	view := messenger.messages[len(messenger.messages)-1]
-	if strings.Contains(view.Text, past.Start().UTC().Format("2006-01-02 15:04")) {
+	if strings.Contains(view.Text, past.Start().UTC().Format("2006.01.02 15:04")) {
 		t.Fatal("editor displayed a past range")
 	}
 
@@ -4967,12 +5727,12 @@ func TestAvailabilityViewsHidePastPortions(t *testing.T) {
 	})
 
 	for _, text := range []string{view.text, result} {
-		if strings.Contains(text, pastStart.Format("2006-01-02 15:04")) ||
-			strings.Contains(text, ongoingStart.Format("2006-01-02 15:04")) {
+		if strings.Contains(text, pastStart.Format("2006.01.02 15:04")) ||
+			strings.Contains(text, ongoingStart.Format("2006.01.02 15:04")) {
 			t.Fatalf("view included past availability: %s", text)
 		}
 
-		if !strings.Contains(text, ongoingEnd.Format("2006-01-02 15:04")) {
+		if !strings.Contains(text, ongoingEnd.Format("2006.01.02 15:04")) {
 			t.Fatalf("view omitted the remaining ongoing range: %s", text)
 		}
 	}
@@ -5284,7 +6044,7 @@ func TestSubmittedAvailabilityViewing(t *testing.T) {
 
 	text := messenger.edits[0].Text
 	if !strings.Contains(text, "Ada — Asia/Seoul") ||
-		!strings.Contains(text, "2030-01-02 09:15:01.123 +09:00") {
+		!strings.Contains(text, "2030.01.02 09:15:01.123") {
 		t.Fatalf("submission view = %q", text)
 	}
 
@@ -5296,7 +6056,7 @@ func TestSubmittedAvailabilityViewing(t *testing.T) {
 		t.Fatalf("past-only submission view = %q", text)
 	}
 
-	if strings.Contains(text, past.Start().UTC().Format("2006-01-02 15:04")) {
+	if strings.Contains(text, past.Start().UTC().Format("2006.01.02 15:04")) {
 		t.Fatal("past range was displayed")
 	}
 
@@ -5368,8 +6128,8 @@ func TestCommonAvailabilityViewPolicies(t *testing.T) {
 	view, err = runtime.commonAvailability(ctx, group, "session", -1, 0)
 	if err != nil || !strings.Contains(view.text, "Submissions included: 2") ||
 		!strings.Contains(view.text, "45m") ||
-		!strings.Contains(view.text, "2030-01-01 23:45 +00:00") ||
-		!strings.Contains(view.text, "2030-01-02 08:45 +09:00") {
+		!strings.Contains(view.text, "2030.01.01 23:45") ||
+		!strings.Contains(view.text, "2030.01.02 08:45") {
 		t.Fatalf("common availability = %q, %v", view.text, err)
 	}
 
@@ -5538,7 +6298,7 @@ func TestSubmittedAvailabilityResolvesOnlyDisplayedSubmitter(t *testing.T) {
 
 	second, err := runtime.submittedAvailability(context.Background(), group, "session", -1, 1)
 	if err != nil || len(lookup.calls) != 1 || !strings.Contains(second.text, "User100 — UTC") ||
-		!strings.Contains(second.text, "2030-01-01 06:00 +00:00") {
+		!strings.Contains(second.text, "2030.01.01 06:00") {
 		t.Fatal("continuation page lost its submitter or re-queried the name")
 	}
 
@@ -5585,13 +6345,13 @@ func TestCommonAvailabilityPaginationKeepsRangeContext(t *testing.T) {
 
 	first, err := runtime.commonAvailability(context.Background(), group, "session", -1, 0)
 	if err != nil || !strings.Contains(first.text, "Duration: 1h 30m") ||
-		!strings.Contains(first.text, "2030-01-01 23:00 +00:00") {
+		!strings.Contains(first.text, "2030.01.01 23:00") {
 		t.Fatal("first common page omitted its range context")
 	}
 
 	second, err := runtime.commonAvailability(context.Background(), group, "session", -1, 1)
 	if err != nil || !strings.Contains(second.text, "Duration: 1h 30m") ||
-		!strings.Contains(second.text, "2030-01-01 23:00 +00:00") ||
+		!strings.Contains(second.text, "2030.01.01 23:00") ||
 		!strings.Contains(second.text, "Europe/London") {
 		t.Fatal("continued time zones lost the common range context")
 	}
@@ -5603,18 +6363,18 @@ func TestCommonAvailabilityPaginationKeepsRangeContext(t *testing.T) {
 
 func TestTimePresentationKeepsPrecisionAndReadableDurations(t *testing.T) {
 	instant := time.Date(2030, time.January, 1, 12, 30, 0, 0, time.UTC)
-	if formatLocalInstant(instant, time.UTC) != "2030-01-01 12:30 +00:00" {
+	if formatLocalInstant(instant, time.UTC) != "2030.01.01 12:30" {
 		t.Fatal("minute-aligned time included unnecessary seconds")
 	}
 
 	precise := instant.Add(1500 * time.Millisecond)
-	if formatLocalInstant(precise, time.UTC) != "2030-01-01 12:30:01.5 +00:00" {
+	if formatLocalInstant(precise, time.UTC) != "2030.01.01 12:30:01.5" {
 		t.Fatal("sub-minute precision was lost")
 	}
 
 	location := time.FixedZone("historic", 9*60+21)
-	if !strings.HasSuffix(formatLocalInstant(instant, location), "+00:09:21") {
-		t.Fatal("historical offset seconds were omitted")
+	if offsetLayout(instant.In(location)) != " -07:00:00" {
+		t.Fatal("historical offset seconds were omitted from the offset layout")
 	}
 
 	if formatRangeDuration(instant, instant.Add(90*time.Minute)) != "1h 30m" || formatRangeDuration(instant, instant.Add(45*time.Minute)) != "45m" ||
@@ -7267,6 +8027,195 @@ func TestDiagnosticLogsDistinguishInternalAndExternalFailures(t *testing.T) {
 		!strings.Contains(logText, "repository:chat") ||
 		strings.Contains(logText, "read telegram group") || strings.Contains(logText, secret) {
 		t.Fatalf("repository failure was not safely classified: %q", logText)
+	}
+}
+
+func TestWelcomeReflectsAdministratorStatusAndRecovery(t *testing.T) {
+	runtime, _, messenger, key, _ := availabilityTestRuntime(t)
+	runtime.usernames = []string{"SyncUpBot"}
+	lookup := runtime.authorizer.members.(*testMemberLookup)
+	lookup.members[1] = testMember(models.ChatMemberTypeMember, false)
+	runtime.startedAt = time.Now().Add(-time.Minute)
+
+	added := &models.Update{
+		ID: 1,
+		MyChatMember: &models.ChatMemberUpdated{
+			Date:          int(time.Now().Unix()),
+			OldChatMember: *testMember(models.ChatMemberTypeLeft, false),
+			NewChatMember: *testMember(models.ChatMemberTypeMember, false),
+		},
+	}
+
+	runtime.handleBotMembership(context.Background(), key.GroupID, added, 0)
+	if runtime.recovery.status(key.GroupID) != recoveryBlocked || len(messenger.messages) != 1 {
+		t.Fatal("non-administrator welcome did not block scheduling")
+	}
+
+	markup, ok := messenger.messages[0].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	wantURL := "https://t.me/SyncUpBot?startgroup&admin=manage_chat+restrict_members"
+	if !ok || markup.InlineKeyboard[0][0].URL != wantURL ||
+		!strings.Contains(messenger.messages[0].Text, "group settings") {
+		t.Fatal("welcome did not provide administrator setup and manual instructions")
+	}
+
+	lookup.members[1] = testMember(models.ChatMemberTypeAdministrator, false)
+	promoted := &models.Update{
+		ID: 2,
+		MyChatMember: &models.ChatMemberUpdated{
+			Date:          int(time.Now().Unix()),
+			OldChatMember: *testMember(models.ChatMemberTypeMember, false),
+			NewChatMember: *testMember(models.ChatMemberTypeAdministrator, false),
+		},
+	}
+
+	runtime.handleBotMembership(context.Background(), key.GroupID, promoted, 1)
+	if runtime.recovery.status(key.GroupID) != recoveryReady || len(messenger.messages) != 2 {
+		t.Fatal("administrator promotion did not reconcile and display the menu")
+	}
+
+	markup, ok = messenger.messages[1].ReplyMarkup.(*models.InlineKeyboardMarkup)
+	if !ok || markup.InlineKeyboard[0][0].CallbackData == "" ||
+		!strings.Contains(messenger.messages[1].Text, message(LanguageEnglish, msgMenuTitle)) {
+		t.Fatal("ready welcome did not contain the main menu")
+	}
+
+	runtime.recovery.setStatus(key.GroupID, recoveryWaiting)
+	group := runtime.chats.(*testRuntimeChats).groups[-10]
+	runtime.sendWelcome(context.Background(), group, true)
+	if messenger.messages[2].Text != message(LanguageEnglish, msgGroupRecovering) ||
+		messenger.messages[2].ReplyMarkup != nil {
+		t.Fatal("welcome exposed the menu before recovery completed")
+	}
+}
+
+func TestStartOffersAdministratorSetup(t *testing.T) {
+	runtime, _, messenger, key, _ := availabilityTestRuntime(t)
+	lookup := runtime.authorizer.members.(*testMemberLookup)
+	lookup.members[1] = testMember(models.ChatMemberTypeMember, false)
+
+	command := testGroupMessage(-10, 20)
+	command.Message.Text = "/start"
+	runtime.handleUpdate(context.Background(), key.GroupID, command)
+
+	if len(messenger.messages) != 1 || messenger.messages[0].ReplyMarkup != nil ||
+		!strings.Contains(messenger.messages[0].Text, "group settings") {
+		t.Fatal("start did not provide a manual setup fallback without a bot username")
+	}
+}
+
+func TestWelcomeForBotAddedAsAdministrator(t *testing.T) {
+	runtime, _, messenger, key, _ := availabilityTestRuntime(t)
+	runtime.startedAt = time.Now().Add(-time.Minute)
+
+	added := &models.Update{
+		ID: 1,
+		MyChatMember: &models.ChatMemberUpdated{
+			Date:          int(time.Now().Unix()),
+			OldChatMember: *testMember(models.ChatMemberTypeLeft, false),
+			NewChatMember: *testMember(models.ChatMemberTypeAdministrator, false),
+		},
+	}
+
+	runtime.handleBotMembership(context.Background(), key.GroupID, added, 0)
+	if len(messenger.messages) != 1 || runtime.recovery.status(key.GroupID) != recoveryReady ||
+		!strings.Contains(messenger.messages[0].Text, message(LanguageEnglish, msgMenuTitle)) {
+		t.Fatal("bot added as administrator did not show the ready menu")
+	}
+}
+
+func TestCitySearchGuidance(t *testing.T) {
+	searcher, err := timezone.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, example := range []struct {
+		language Language
+		city     string
+	}{
+		{
+			language: LanguageEnglish,
+			city:     "Seoul",
+		},
+		{
+			language: LanguageKorean,
+			city:     "서울",
+		},
+	} {
+		prompt := message(example.language, msgAvailabilitySearch)
+		if !strings.Contains(prompt, example.city) || strings.Contains(prompt, "IANA") {
+			t.Fatalf("city search prompt = %q", prompt)
+		}
+
+		results, err := searcher.Search(example.city, string(example.language))
+		foundCity := false
+		for _, result := range results {
+			foundCity = foundCity || result.CityID != ""
+		}
+
+		if err != nil || !foundCity {
+			t.Fatalf("city search for %s returned %+v, %v", example.city, results, err)
+		}
+	}
+}
+
+func TestAvailabilitySearchPrefersCities(t *testing.T) {
+	runtime, _, _, key, callback := availabilityTestRuntime(t)
+	runtime.handleUpdate(context.Background(), key.GroupID, callback)
+
+	state, err := runtime.inputs.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reply := testGroupMessage(-10, 20)
+	reply.Message.Text = "Seoul"
+	reply.Message.ReplyToMessage = &models.Message{
+		ID: int(state.PromptMessageID),
+	}
+	runtime.handleUpdate(context.Background(), key.GroupID, reply)
+
+	snapshot, err := runtime.availabilitySnapshot(key, state.FlowID)
+	if err != nil || snapshot.view != "zones" || len(snapshot.results) == 0 {
+		t.Fatalf("city search results = %+v, %v", snapshot.results, err)
+	}
+
+	for _, result := range snapshot.results {
+		if result.CityID == "" {
+			t.Fatalf("city search included a standalone time zone: %+v", result)
+		}
+	}
+}
+
+func TestCalendarLabelsAndInputGuidance(t *testing.T) {
+	for _, language := range []Language{LanguageEnglish, LanguageKorean} {
+		snapshot := availabilitySnapshot{
+			view:  "calendar",
+			month: time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC),
+		}
+		group := ChatGroup{
+			Language: language,
+		}
+		view := renderAvailability(group, "flow", snapshot)
+
+		if len(view.keyboard) < 3 || view.keyboard[0][1].Text != "2030.01" ||
+			len(view.keyboard[1]) != 7 || view.keyboard[2][1].Text != "1" {
+			t.Fatalf("calendar labels do not align with date buttons: %+v", view.keyboard)
+		}
+
+		for _, command := range []string{"/resume:", "/back:", "/cancel:"} {
+			if !strings.Contains(view.text, command) {
+				t.Fatalf("calendar guidance is missing %s: %q", command, view.text)
+			}
+		}
+
+		if !validKeyboard(view.keyboard) {
+			t.Fatal("calendar keyboard has invalid callbacks")
+		}
+	}
+
+	if message(LanguageKorean, msgTitlePrompt) != "세션 제목을 입력하세요." {
+		t.Fatal("Korean session title prompt was not simplified")
 	}
 }
 

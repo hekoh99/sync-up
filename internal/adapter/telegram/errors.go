@@ -51,11 +51,15 @@ var (
 
 var ErrExecutorStopped = errors.New("telegram executor stopped")
 
+var errGroupRetired = errors.New("telegram group identity has been retired")
+
 var errConfirmationOutdated = errors.New("common availability is outdated")
 
 var errNoAvailability = errors.New("availability submission does not exist")
 
 var errInvalidRecoveryIdentity = errors.New("invalid telegram submitter identity")
+
+var errBotRemoved = errors.New("telegram bot was removed from the group")
 
 var errGroupNotReady = errors.New("group recovery is incomplete")
 

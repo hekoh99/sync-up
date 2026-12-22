@@ -168,6 +168,11 @@ The Bot does not automatically pin the main menu.
 | `/notifications` | Configure the group's notification policy |
 
 When the Bot is added to a group, it provides a welcome message and the appropriate setup or main menu instructions.
+If the Bot has administrator access, show the main menu after group recovery completes.
+Otherwise, explain how a group administrator can grant access and offer Telegram's
+administrator setup link when the Bot's username is available. The link asks the
+user to choose a group; it does not grant access without confirmation.
+The setup link requests Manage Chat and preselects Ban Users (`restrict_members`).
 
 ### 5.2. Main Menu Without an Open Session
 
@@ -282,6 +287,7 @@ The adapter supports searching for time zones using:
 - IANA Time Zone IDs.
 
 Search results are presented through Inline Keyboards.
+The input prompt uses familiar city names as examples; IANA IDs remain accepted.
 
 Cities with identical or similar names should include country or regional information to distinguish them.
 
@@ -338,6 +344,13 @@ The adapter does not infer or require time zones from users who have not submitt
 Availability is entered through an Inline Keyboard-based calendar and time slot selection interface.
 
 The user selects a date and then selects or deselects individual time slots for that date.
+Show input command guidance before the calendar, with the month and localized
+weekday labels directly above the date buttons.
+
+Display dates as `YYYY.MM.DD` and separate time range boundaries with `~`.
+Time slots use `HH:mm ~ HH:mm`; show UTC offsets when needed to distinguish
+repeated local times during an offset transition. Date input accepts
+`YYYY.MM.DD` as well as `YYYY-MM-DD`.
 
 The initial implementation uses individual slot selection rather than start-and-end range selection.
 
@@ -740,6 +753,15 @@ Reconciliation must not modify Confirmed Sessions.
 
 Recovery is serialized through the same group execution path as requests and targets the specific inspected Session ID. Scheduling access remains gated per group until recovery and required Bot permissions are verified, including after startup, re-addition, and administrator privilege restoration. Retry transient failures without blocking the group executor while waiting. A missing mapping or an unverified permission does not establish readiness.
 
+When Telegram confirms that the Bot has been kicked from the group, or a
+membership result confirms that it lacks administrator access, mark the group
+Blocked and stop automatic retries until a re-addition, privilege restoration,
+or an authorized request triggers recovery. Recognize only known Bot-removal
+responses from a lookup of the Bot itself. Other Forbidden responses remain
+unverified and are retried; they do not establish that anyone has departed.
+Preserve Sessions and group settings while recovery is blocked. If Telegram
+changes its removal response, treat the unrecognized response as unverified.
+
 ### 13.7. Recovery Limitations
 
 The initial implementation maintains consistency using observable Telegram events and current membership information.
@@ -953,9 +975,11 @@ Existing Sessions and group settings must remain accessible following migration.
 
 The migration must not create an unrelated scheduling group or invalidate the immutable GroupID of existing Sessions.
 
-Process observed migration messages in reception order, update the mapping before admitting subsequent work, and route old queued and new work through the same GroupID. Store the initial and current Chat IDs in the group record, so either endpoint of the observed Group-to-Supergroup migration can be resolved and duplicate messages handled idempotently. Reject mapping conflicts without merging groups. Queued work uses the current Chat ID for API requests. Separate migration history and automatic recovery of missed migration events are out of scope.
+Process observed migration messages in reception order, update the mapping before admitting subsequent work, and route old queued and new work through the same GroupID. Store the initial and current Chat IDs in the group record, so either endpoint of the observed Group-to-Supergroup migration can be resolved and duplicate messages handled idempotently. Queued work uses the current Chat ID for API requests. Separate migration history and automatic recovery of missed migration events are out of scope.
 
-Telegram's [Bot API dialog IDs](https://core.telegram.org/api/bots/ids) are unique across peers, with distinct ranges for Basic Groups and Supergroups. An unexpected mapping conflict or storage failure stops polling with a clear error before the failed Update is acknowledged. Investigate the failure before restarting; SyncUp does not maintain a separate identity quarantine.
+An update for the new Supergroup can arrive before the migration message and create a duplicate mapping. Pause admission of new duplicate-group work and let already admitted work finish before checking whether it can be removed. The adapter may remove that duplicate only if it has default settings, no Sessions, and no queued or running work or active input state. Block new work and input for the duplicate during this check. Remove it and update the original mapping in one transaction, preserving the original GroupID and its data. Reject every other conflict without merging group data.
+
+Telegram's [Bot API dialog IDs](https://core.telegram.org/api/bots/ids) are unique across peers, with distinct ranges for Basic Groups and Supergroups. A conflict that does not meet the empty-duplicate exception, or a storage failure, stops polling with a clear error before the failed Update is acknowledged. Investigate the failure before restarting; SyncUp does not maintain a separate identity quarantine.
 
 ## 18. Telegram Library and Update Reception
 

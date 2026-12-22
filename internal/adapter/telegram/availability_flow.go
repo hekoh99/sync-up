@@ -304,13 +304,29 @@ func (runtime *Runtime) handleAvailabilityReply(
 			return
 		}
 
-		if err == nil && len(results) == 0 {
+		var cities []timezone.Result
+		for _, result := range results {
+			if result.CityID != "" {
+				cities = append(cities, result)
+			}
+		}
+
+		if len(cities) > 0 {
+			results = cities
+		}
+
+		if len(results) == 0 {
 			runtime.sendRequested(ctx, group, member.ChatID, message(group.Language, msgAvailabilityNoResults), nil)
 			return
 		}
 	case availabilityDateInput:
 		var parsed time.Time
-		parsed, err = time.Parse("2006-01-02", strings.TrimSpace(update.Message.Text))
+		dateText := strings.TrimSpace(update.Message.Text)
+		parsed, err = time.Parse("2006.01.02", dateText)
+		if err != nil {
+			parsed, err = time.Parse("2006-01-02", dateText)
+		}
+
 		if err != nil {
 			runtime.sendRequested(ctx, group, member.ChatID, message(group.Language, msgAvailabilityDateInvalid), nil)
 			return
@@ -811,28 +827,22 @@ func (runtime *Runtime) submitAvailability(
 	}
 
 	_ = runtime.inputs.Remove(key, state.FlowID)
-	keyboard := [][]models.InlineKeyboardButton{{
-		button(message(group.Language, msgAvailabilityReview), "availability:"+state.SessionID),
-	}}
+	keyboard := [][]models.InlineKeyboardButton{
+		{
+			button(message(group.Language, msgEditAvailability), "availability:"+state.SessionID),
+			button(message(group.Language, msgWithdrawAvailability), "withdraw:"+state.SessionID),
+		},
+		{
+			button(message(group.Language, msgMainMenu), "menu"),
+		},
+	}
+
 	details, err := runtime.scheduling.GetSession(ctx, state.SessionID, group.GroupID)
 	if err != nil {
 		logFailure(runtime.logger, "telegram availability refresh failed", err, false, "group_id", group.GroupID)
 		text := textAvailabilityAcknowledgement(group.Language, replaced)
 
-		if replaced || group.NotificationMode == NotificationOff {
-			view := screen{
-				text:     text,
-				keyboard: keyboard,
-			}
-
-			if editError := runtime.editScreen(ctx, group, callback.Message.Message.ID, view); editError != nil {
-				logFailure(runtime.logger, "telegram availability result update failed", editError, true,
-					"group_id", group.GroupID)
-			}
-		} else {
-			runtime.sendMutationResponse(ctx, group, text, keyboard, true)
-		}
-
+		runtime.showAvailabilityResult(ctx, group, callback.Message.Message.ID, text, keyboard, replaced)
 		return text
 	}
 
@@ -851,21 +861,31 @@ func (runtime *Runtime) submitAvailability(
 		runtime.logger.Warn("telegram availability result missing", "group_id", group.GroupID)
 	}
 
-	if replaced || group.NotificationMode == NotificationOff {
-		view := screen{
-			text:     text,
-			keyboard: keyboard,
-		}
-
-		err := runtime.editScreen(ctx, group, callback.Message.Message.ID, view)
-		if err != nil {
-			logFailure(runtime.logger, "telegram availability result update failed", err, true, "group_id", group.GroupID)
-		}
-	} else {
-		runtime.sendMutationResponse(ctx, group, text, keyboard, true)
-	}
+	runtime.showAvailabilityResult(ctx, group, callback.Message.Message.ID, text, keyboard, replaced)
 
 	return textAvailabilityAcknowledgement(group.Language, replaced)
+}
+
+func (runtime *Runtime) showAvailabilityResult(
+	ctx context.Context,
+	group ChatGroup,
+	messageID int,
+	text string,
+	keyboard [][]models.InlineKeyboardButton,
+	replaced bool,
+) {
+	view := screen{
+		text:     text,
+		keyboard: keyboard,
+	}
+
+	if err := runtime.editScreen(ctx, group, messageID, view); err != nil {
+		logFailure(runtime.logger, "telegram availability result update failed", err, true, "group_id", group.GroupID)
+	}
+
+	if !replaced && group.NotificationMode != NotificationOff {
+		runtime.sendMutationResponse(ctx, group, text, keyboard, true)
+	}
 }
 
 func textAvailabilityAcknowledgement(language Language, replaced bool) string {

@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -97,6 +98,10 @@ func (authorization *authorizer) getMember(
 		return lookupError
 	})
 	if err != nil {
+		if userID == authorization.botID && telegramBotRemoved(err) {
+			return nil, fmt.Errorf("%w: %w: %w", ErrBotAdminRequired, errBotRemoved, err)
+		}
+
 		return nil, fmt.Errorf("%w: %w", ErrAuthorizationUnavailable, err)
 	}
 
@@ -105,6 +110,24 @@ func (authorization *authorizer) getMember(
 	}
 
 	return member, nil
+}
+
+// The client wraps Telegram's description with ErrorForbidden. Match only
+// known self-membership removal responses; other 403 errors remain unverified.
+func telegramBotRemoved(err error) bool {
+	if !errors.Is(err, bot.ErrorForbidden) {
+		return false
+	}
+
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		switch current.Error() {
+		case "forbidden, Forbidden: bot was kicked from the group chat",
+			"forbidden, Forbidden: bot was kicked from the supergroup chat":
+			return true
+		}
+	}
+
+	return false
 }
 
 func validChatMember(member *models.ChatMember) bool {

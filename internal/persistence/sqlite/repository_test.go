@@ -42,6 +42,96 @@ func requireKind(t *testing.T, err error, kind scheduling.ErrorKind) {
 	}
 }
 
+func TestLocalAvailabilitySurvivesSQLiteRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "availability.sqlite")
+	repository, err := openTestRepository(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	session, err := scheduling.NewSession("session", "group", "Meeting", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+
+	service, err := scheduling.NewService(repository, time.Now, func() string { return "unused" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	date := telegram.LocalDate{
+		Year:  2035,
+		Month: time.January,
+		Day:   10,
+	}
+	slots, err := telegram.GenerateTimeSlots(date, "America/Toronto", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	editor, err := telegram.NewAvailabilityEditor(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := editor.SetTimeZone("America/Toronto"); err != nil {
+		t.Fatal(err)
+	}
+
+	selected := slots[0]
+	if err := editor.ToggleSlot(selected, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	zone, availability, err := editor.Submission()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.SubmitAvailability(ctx, "session", "group", "user", zone, availability); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	repository, err = openTestRepository(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+
+	service, err = scheduling.NewService(repository, time.Now, func() string { return "unused" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stored, err := service.GetMyAvailability(ctx, "session", "group", "user")
+	if err != nil || stored == nil || stored.TimeZone != "America/Toronto" || len(stored.Ranges) != 1 {
+		t.Fatalf("stored availability = %+v, %v", stored, err)
+	}
+
+	if !stored.Ranges[0].Start.Equal(selected.StartUTC) || !stored.Ranges[0].End.Equal(selected.EndUTC) {
+		t.Fatalf("stored range = %+v, selected = %+v", stored.Ranges[0], selected)
+	}
+
+	location, err := time.LoadLocation(stored.TimeZone)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if stored.Ranges[0].Start.In(location).Format("15:04") != "00:00" ||
+		stored.Ranges[0].End.In(location).Format("15:04") != "00:30" {
+		t.Fatal("persisted UTC instants did not reproduce the selected local times")
+	}
+}
+
 func TestRecoveryTargetsAndSessionBoundDeparture(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "recovery.sqlite")
@@ -1483,6 +1573,151 @@ func TestChatRepositoryRollsBackMigrationAndValidatesSettings(t *testing.T) {
 	}
 	if _, err := chats.RegisterChat(ctx, 42); !errors.Is(err, telegram.ErrInvalidChatSettings) {
 		t.Fatalf("private chat registration = %v", err)
+	}
+}
+
+func TestMigrationDiscardsOnlyEmptyDuplicateAtomically(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		language   telegram.Language
+		mode       telegram.NotificationMode
+		hasSession bool
+		failUpdate bool
+		wantMove   bool
+	}{
+		{
+			name:     "empty",
+			wantMove: true,
+		},
+		{
+			name:     "language",
+			language: telegram.LanguageKorean,
+		},
+		{
+			name: "notifications",
+			mode: telegram.NotificationSilent,
+		},
+		{
+			name:       "session",
+			hasSession: true,
+		},
+		{
+			name:       "rollback",
+			failUpdate: true,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := context.Background()
+			database, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+
+			chats := NewChatRepository(database)
+			original, err := chats.RegisterChat(ctx, -11)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			duplicate, err := chats.RegisterChat(ctx, -100111)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := chats.SetLanguage(ctx, original.GroupID, telegram.LanguageKorean); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := chats.SetNotificationMode(ctx, original.GroupID, telegram.NotificationSilent); err != nil {
+				t.Fatal(err)
+			}
+
+			if testCase.language != "" {
+				if err := chats.SetLanguage(ctx, duplicate.GroupID, testCase.language); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if testCase.mode != "" {
+				if err := chats.SetNotificationMode(ctx, duplicate.GroupID, testCase.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			sessions := NewSessionRepository(database)
+			originalSession, err := scheduling.NewSession("original", original.GroupID, "Original", "user")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := sessions.Create(ctx, originalSession); err != nil {
+				t.Fatal(err)
+			}
+
+			if testCase.hasSession {
+				session, err := scheduling.NewSession("duplicate", duplicate.GroupID, "Duplicate", "user")
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if err := sessions.Create(ctx, session); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if testCase.failUpdate {
+				_, err := database.writeDB.ExecContext(ctx, `
+					CREATE TRIGGER reject_duplicate_move BEFORE UPDATE OF current_chat_id ON telegram_groups
+					BEGIN SELECT RAISE(ABORT, 'test failure'); END`)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			moved, err := chats.MigrateChatDiscardingEmptyDuplicate(ctx, -11, -100111)
+			if testCase.wantMove {
+				if err != nil || moved.GroupID != original.GroupID || moved.CurrentChatID != -100111 ||
+					moved.Language != telegram.LanguageKorean || moved.NotificationMode != telegram.NotificationSilent {
+					t.Fatalf("migration = %+v, %v", moved, err)
+				}
+
+				for _, id := range []int64{-11, -100111} {
+					found, err := chats.FindByChatID(ctx, id)
+					if err != nil || found.GroupID != original.GroupID {
+						t.Fatalf("lookup %d = %+v, %v", id, found, err)
+					}
+				}
+
+				if _, err := chats.FindByGroupID(ctx, duplicate.GroupID); !errors.Is(err, telegram.ErrChatNotFound) {
+					t.Fatalf("duplicate group remains: %v", err)
+				}
+
+				if _, err := chats.MigrateChat(ctx, -11, -100111); err != nil {
+					t.Fatalf("repeated migration = %v", err)
+				}
+			} else {
+				if err == nil || (!testCase.failUpdate && !errors.Is(err, telegram.ErrChatMappingConflict)) {
+					t.Fatalf("expected rejected migration, got %v", err)
+				}
+
+				found, err := chats.FindByGroupID(ctx, duplicate.GroupID)
+				if err != nil || found.CurrentChatID != -100111 {
+					t.Fatalf("duplicate was lost after failure: %+v, %v", found, err)
+				}
+
+				found, err = chats.FindByGroupID(ctx, original.GroupID)
+				if err != nil || found.CurrentChatID != -11 || found.Language != telegram.LanguageKorean ||
+					found.NotificationMode != telegram.NotificationSilent {
+					t.Fatalf("original mapping changed after failure: %+v, %v", found, err)
+				}
+			}
+
+			stored, err := sessions.Get(ctx, "original")
+			if err != nil || stored.GroupID() != original.GroupID {
+				t.Fatalf("original session changed: %+v, %v", stored, err)
+			}
+		})
 	}
 }
 

@@ -47,6 +47,7 @@ type InputStateManager struct {
 	mutex        sync.Mutex
 	states       map[InputKey]InputState
 	replacements map[InputKey]inputReplacement
+	reserved     map[string]bool
 	now          func() time.Time
 }
 
@@ -54,6 +55,7 @@ func NewInputStateManager() *InputStateManager {
 	return &InputStateManager{
 		states:       make(map[InputKey]InputState),
 		replacements: make(map[InputKey]inputReplacement),
+		reserved:     make(map[string]bool),
 		now:          time.Now,
 	}
 }
@@ -65,6 +67,39 @@ func (manager *InputStateManager) Clear() {
 
 	clear(manager.states)
 	clear(manager.replacements)
+	clear(manager.reserved)
+}
+
+func (manager *InputStateManager) reserveEmptyGroup(groupID string) bool {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	if _, exists := manager.reserved[groupID]; exists {
+		return false
+	}
+
+	now := manager.now()
+	for key := range manager.states {
+		if key.GroupID == groupID {
+			if _, active := manager.active(key, now); active {
+				return false
+			}
+		}
+	}
+
+	manager.reserved[groupID] = false
+	return true
+}
+
+func (manager *InputStateManager) releaseGroup(groupID string, retired bool) {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	if retired {
+		manager.reserved[groupID] = true
+	} else {
+		delete(manager.reserved, groupID)
+	}
 }
 
 // Start creates a flow only when none is active. ErrInputAlreadyActive lets
@@ -525,6 +560,10 @@ func (manager *InputStateManager) active(key InputKey, now time.Time) (InputStat
 }
 
 func (manager *InputStateManager) newState(key InputKey, state InputState, now time.Time) (InputState, error) {
+	if _, reserved := manager.reserved[key.GroupID]; reserved {
+		return InputState{}, errGroupRetired
+	}
+
 	var identifier [16]byte
 	if _, err := rand.Read(identifier[:]); err != nil {
 		return InputState{}, err
