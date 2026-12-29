@@ -3,6 +3,8 @@ module github.com/hekoh99/sync-up
 go 1.25.3
 
 require (
+	github.com/go-telegram/bot v1.32.0
+	github.com/joho/godotenv v1.5.1
 	github.com/mattn/go-sqlite3 v1.14.24
 	gorm.io/driver/sqlite v1.6.0
 	gorm.io/gorm v1.31.2
